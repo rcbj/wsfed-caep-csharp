@@ -34,7 +34,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   wsfed-caep metadata --config demo/wsfed.json
 ```
 
-The generated certificate is `CN=wsfed-caep-csharp demo RP` (or `--cn`), `OU=` the realm (cut at 64 characters), with the realm as a subjectAltName URI. The realm is `--realm`, else the configuration's, moved to `--public-url` (or `PUBLIC_URL`, else `PORT`) as the demo moves it. The Shared Signals client certificate is issued by the realm: its common name is the application identifier (the URL the relying party is registered at), and the issue label names this relying party and that URL. See [docs/remote-pep.md](docs/remote-pep.md).
+The generated certificate is `CN=wsfed-caep-csharp demo RP` (or `--cn`), `OU=` the realm (cut at 64 characters), with the realm as a subjectAltName URI. The realm is `--realm`, else the configuration's, moved to `--public-url` (or `PUBLIC_URL`, else `PORT`) as the demo moves it. The Shared Signals client certificate is issued by the realm: its common name is the application identifier (the URL the relying party is registered at). The issue label is `wsfed-caep-csharp demo SSF receiver` (iya-sts allows 40 characters, so the label does not include the reply URL). See [docs/remote-pep.md](docs/remote-pep.md).
 
 **The embedded PEP is optional**, as the Rust crate's `pep` feature. A plain `dotnet build` has none and refuses a `pep` section (`WsfedConfig.PepNotBuilt`). `-p:IyaPep=true` builds it in, against `IyaSec.IyaPep` packed from the `iya-pep-csharp` commit in `iya-pep.commit` (`scripts/pack_iya_pep.sh iya-pep.commit /nupkg`). The images and the released package are built with it; the package carries `IyaSec.IyaPep.dll` itself. See [docs/remote-pep.md](docs/remote-pep.md).
 
