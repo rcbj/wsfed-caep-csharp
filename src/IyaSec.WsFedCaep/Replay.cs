@@ -3,7 +3,26 @@
 
 namespace IyaSec.WsFed;
 
-public sealed class MemoryReplayCache
+/// <summary>
+/// Where accepted assertion ids are remembered until they expire, so each is
+/// accepted once. <see cref="MemoryReplayCache"/> is the default; an
+/// application with several processes implements this over a shared store (a
+/// database or cache with an atomic insert-if-absent) and passes it to
+/// <see cref="RelyingParty.Create"/> or <see cref="RelyingParty.FromFile"/>.
+/// </summary>
+public interface IReplayCache
+{
+    /// <summary>
+    /// Records <paramref name="assertionId"/> until <paramref name="expiresAt"/>
+    /// and answers false, or answers true when it is already recorded and live.
+    /// The check and the record must be ONE atomic step: of several callers
+    /// presenting the same id at once, exactly one may get false.
+    /// </summary>
+    bool CheckAndRecord(string assertionId, DateTimeOffset expiresAt);
+}
+
+/// <summary>The in-process replay cache, bounded, safe from any thread.</summary>
+public sealed class MemoryReplayCache : IReplayCache
 {
     readonly object _gate = new();
     readonly Dictionary<string, long> _entries = new();

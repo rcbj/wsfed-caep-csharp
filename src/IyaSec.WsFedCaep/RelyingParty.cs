@@ -53,21 +53,30 @@ public sealed class RelyingParty
     /// <summary>The embedded PEP, when the configuration has a pep section.</summary>
     public Pep? Pep { get; private set; }
 #endif
-    readonly MemoryReplayCache _replay = new();
+    readonly IReplayCache _replay;
 
-    RelyingParty(Resolved config) { Config = config; }
-
-    public static RelyingParty Create(IDictionary<string, object?> config, string? baseDir)
+    RelyingParty(Resolved config, IReplayCache? replay)
     {
-        var party = new RelyingParty(WsfedConfig.Resolve(config, baseDir));
+        Config = config;
+        _replay = replay ?? new MemoryReplayCache();
+    }
+
+    /// <summary>
+    /// Builds a relying party. <paramref name="replay"/> is where accepted
+    /// assertion ids are kept; the default is this process's own
+    /// <see cref="MemoryReplayCache"/>, and several processes pass one shared store.
+    /// </summary>
+    public static RelyingParty Create(IDictionary<string, object?> config, string? baseDir, IReplayCache? replay = null)
+    {
+        var party = new RelyingParty(WsfedConfig.Resolve(config, baseDir), replay);
         party.RefreshMetadata();
         party.StartPep();
         return party;
     }
 
-    public static RelyingParty FromFile(string path, IDictionary<string, object?>? overrides)
+    public static RelyingParty FromFile(string path, IDictionary<string, object?>? overrides, IReplayCache? replay = null)
     {
-        var party = new RelyingParty(WsfedConfig.ReadFile(path, overrides));
+        var party = new RelyingParty(WsfedConfig.ReadFile(path, overrides), replay);
         party.RefreshMetadata();
         party.StartPep();
         return party;
@@ -149,6 +158,19 @@ public sealed class RelyingParty
             catch (Exception ex) { throw new WsFedException("metadata", "the identity provider metadata file " + source + " cannot be read", ex); }
         }
         var meta = Metadata.Read(xml, Config.IdPEntityId);
+        Idp = meta;
+        return meta;
+    }
+
+    /// <summary><see cref="RefreshMetadata"/> with a metadata URL fetched without blocking a thread.</summary>
+    public async Task<IdPMetadata> RefreshMetadataAsync(CancellationToken cancel = default)
+    {
+        var source = Config.IdPMetadata;
+        if (!source.StartsWith("http://", StringComparison.Ordinal) && !source.StartsWith("https://", StringComparison.Ordinal)) return RefreshMetadata();
+        TlsMaterial? tls = string.IsNullOrEmpty(Config.IdPCa) ? null : new TlsMaterial { Ca = Config.IdPCa };
+        var answer = await HttpSend.SendAsync(source, "GET", new Dictionary<string, string> { ["accept"] = "application/samlmetadata+xml, application/xml, text/xml" }, null, tls, "metadata", cancel).ConfigureAwait(false);
+        if (answer.Status != 200) throw new WsFedException("metadata", source + " answered HTTP " + answer.Status);
+        var meta = Metadata.Read(answer.Body, Config.IdPEntityId);
         Idp = meta;
         return meta;
     }

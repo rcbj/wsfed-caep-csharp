@@ -34,8 +34,20 @@ public sealed class App
 
     public RelyingParty Party { get; }
     public SignalsReceiver? Receiver { get; set; }
-    readonly Dictionary<string, Login> _sessions = new();
-    readonly List<(string Type, string Jti)> _events = new();
+    // The signed-in users, each under their own session id. A session lives
+    // SessionLifetime (or less, when the identity provider's SessionNotOnOrAfter
+    // says so); the cookie carries the same Max-Age, an expired session is
+    // never answered, and each sign-in sweeps the expired ones away.
+    readonly Dictionary<string, Held> _sessions = new();
+    // The newest MaxLiveEvents accepted events, for GET /live-status.
+    readonly Queue<(string Type, string Jti)> _events = new();
+
+    /// <summary>How long a demo session lives at most.</summary>
+    public static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
+    /// <summary>How many accepted events /live-status keeps; older ones are dropped.</summary>
+    public const int MaxLiveEvents = 200;
+
+    sealed record Held(Login Login, DateTimeOffset Expires);
     string _receiverState = "not configured";
     readonly byte[] _secret = RandomNumberGenerator.GetBytes(32);
     readonly string _replyPath;
@@ -50,6 +62,8 @@ public sealed class App
             path = reply.AbsolutePath;
         _replyPath = path;
         _secure = replyScheme(party.Config.ReplyUrl) == "https" ? "; Secure" : "";
+        // The route table is built here, before any request thread reads it.
+        Routes();
     }
 
     static string replyScheme(string url) => Uri.TryCreate(url, UriKind.Absolute, out var parsed) ? parsed.Scheme : "";
@@ -95,24 +109,63 @@ public sealed class App
     /// <summary>What GET /live-status reports as receiver.</summary>
     public void SetReceiverState(string state) { lock (_sessions) _receiverState = state; }
 
-    /// <summary>Records an accepted Shared Signals event for GET /live-status.</summary>
+    /// <summary>
+    /// Records an accepted Shared Signals event for GET /live-status; every
+    /// signed-in user sees the list. iya-sts main sets the WS-Federation
+    /// assertion's SessionIndex to the assertion id, while the CAEP
+    /// session-revoked subject names the sign-on session, so the index finds
+    /// nobody and the end callback is not asked to drop this login. Then this
+    /// demo ends the sessions of the PERSON (or email) the event names, and
+    /// nobody else's.
+    /// </summary>
     public void Remember(SignalEvent evt)
     {
-        List<string> ended = new();
+        var receiver = Receiver;
+        List<string> ended;
         lock (_sessions)
         {
-            _events.Add((evt.Type, evt.Jti));
-            // iya-sts main sets the WS-Federation assertion's SessionIndex to the
-            // assertion id. The CAEP session-revoked subject names the sign-on
-            // session instead, so the index finds nobody and the end callback is
-            // not asked to drop this login. This demo has that one session.
-            if (evt.Type == Events.Catalog["session_revoked"] && evt.Sessions.Count == 0)
-            {
-                ended.AddRange(_sessions.Keys);
-                _sessions.Clear();
-            }
+            _events.Enqueue((evt.Type, evt.Jti));
+            while (_events.Count > MaxLiveEvents) _events.Dequeue();
+            ended = UnmatchedRevocation(evt, _sessions.Select(pair => (pair.Key, pair.Value.Login)));
+            foreach (var id in ended) _sessions.Remove(id);
         }
-        foreach (var id in ended) Receiver?.Untrack(id);
+        foreach (var id in ended) receiver?.Untrack(id);
+    }
+
+    /// <summary>
+    /// The local sessions a session-revoked that matched no provider session is
+    /// about: those of the person, or else the email, its subject names. An
+    /// event that names neither, or names someone not signed in here, ends nothing.
+    /// </summary>
+    public static List<string> UnmatchedRevocation(SignalEvent evt, IEnumerable<(string Sid, Login Login)> sessions)
+    {
+        var found = new List<string>();
+        if (evt.Type != Events.Catalog["session_revoked"] || evt.Sessions.Count > 0) return found;
+        evt.Subject.TryGetValue("person", out var person);
+        evt.Subject.TryGetValue("email", out var email);
+        if (string.IsNullOrEmpty(person) && string.IsNullOrEmpty(email)) return found;
+        foreach (var (sid, login) in sessions)
+        {
+            var tracked = MemorySessionIndex.TrackedFrom(sid, login, null, null);
+            var samePerson = !string.IsNullOrEmpty(person) && tracked.Person == person;
+            var sameEmail = !string.IsNullOrEmpty(email) && tracked.Email.Equals(email, StringComparison.OrdinalIgnoreCase);
+            if (samePerson || sameEmail) found.Add(sid);
+        }
+        return found;
+    }
+
+    // The signed-in user of a session id, or null when there is none or it has expired.
+    Login? Current(string sid)
+    {
+        if (sid == "") return null;
+        lock (_sessions)
+        {
+            if (!_sessions.TryGetValue(sid, out var held)) return null;
+            if (held.Expires > DateTimeOffset.UtcNow) return held.Login;
+            _sessions.Remove(sid);
+        }
+        Receiver?.Untrack(sid);
+        return null;
     }
 
     (int, List<HeaderField>, byte[]) LiveStatus(string sid)
@@ -122,7 +175,7 @@ public sealed class App
         string state;
         lock (_sessions)
         {
-            if (sid != "") _sessions.TryGetValue(sid, out who);
+            if (sid != "" && _sessions.TryGetValue(sid, out var held) && held.Expires > DateTimeOffset.UtcNow) who = held.Login;
             events = _events.Select(item => new Dictionary<string, string> { ["type"] = item.Type, ["jti"] = item.Jti }).ToList();
             state = _receiverState;
         }
@@ -252,15 +305,26 @@ public sealed class App
         try { who = Party.HandleReply(new ReplyRequest { Method = "POST", Url = req.Target, Body = Encoding.UTF8.GetString(req.Body) }, ids); }
         catch { return (400, new List<HeaderField> { new("content-type", "text/plain") }, Encoding.UTF8.GetBytes("Sign-in failed.")); }
         var sessionId = B64(RandomNumberGenerator.GetBytes(24));
-        lock (_sessions) _sessions[sessionId] = who;
-        Receiver?.Track(sessionId, who);
+        var expires = DateTimeOffset.UtcNow + SessionLifetime;
+        if (who.SessionNotOnOrAfter is { } until && until < expires) expires = until;
+        var maxAge = (long)Math.Max(0, (expires - DateTimeOffset.UtcNow).TotalSeconds);
+        List<string> swept;
+        lock (_sessions)
+        {
+            var now = DateTimeOffset.UtcNow;
+            swept = _sessions.Where(pair => pair.Value.Expires <= now).Select(pair => pair.Key).ToList();
+            foreach (var id in swept) _sessions.Remove(id);
+            _sessions[sessionId] = new Held(who, expires);
+        }
+        foreach (var id in swept) Receiver?.Untrack(id);
+        Receiver?.Track(sessionId, who, expires);
         var next = "/";
         if (who.RelayState != null && who.RelayState.StartsWith('/') && !who.RelayState.StartsWith("//")) next = who.RelayState;
         return (303, new List<HeaderField>
         {
             new("location", next),
             new("set-cookie", Pending("", 0)),
-            new("set-cookie", "sid=" + Sign(_secret, sessionId) + "; Path=/; HttpOnly; SameSite=Lax" + _secure),
+            new("set-cookie", "sid=" + Sign(_secret, sessionId) + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + maxAge + _secure),
         }, Array.Empty<byte>());
     }
 
@@ -292,7 +356,7 @@ public sealed class App
     (int, List<HeaderField>, byte[]) HomePage(Req req)
     {
         Login? who = null;
-        if (req.Sid != "") { lock (_sessions) _sessions.TryGetValue(req.Sid, out who); }
+        if (req.Sid != "") who = Current(req.Sid);
         var page = "<p><a href=\"/login\">Sign in with WS-Federation</a></p>";
         if (who != null)
             page = "<p>Signed in as <strong>" + Esc(DisplayName(who)) + "</strong> by " + Esc(who.Issuer) + ".</p><form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
@@ -313,7 +377,7 @@ public sealed class App
     (int, List<HeaderField>, byte[]) Enforce(Req req, string resourceType, string resourceId)
     {
         Login? who = null;
-        if (req.Sid != "") { lock (_sessions) _sessions.TryGetValue(req.Sid, out who); }
+        if (req.Sid != "") who = Current(req.Sid);
         if (who == null)
         {
             var unsigned = Shell("<h1>Sign in</h1><p>Sign in to continue.</p>", null);
@@ -368,7 +432,7 @@ public sealed class App
     (int, List<HeaderField>, byte[]) PepStatus(Req req)
     {
         Login? who = null;
-        if (req.Sid != "") { lock (_sessions) _sessions.TryGetValue(req.Sid, out who); }
+        if (req.Sid != "") who = Current(req.Sid);
         if (who == null)
             return (401, new List<HeaderField> { new("content-type", "text/plain; charset=utf-8"), new("cache-control", "no-store") }, Encoding.UTF8.GetBytes("sign in first"));
 #if IYA_PEP
@@ -470,35 +534,55 @@ public static class DemoHost
         Console.WriteLine("wsfed-caep demo on port " + port);
         using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => StopListening(listener));
         using var intr = PosixSignalRegistration.Create(PosixSignal.SIGINT, _ => StopListening(listener));
+        // The application (the relying party and its Shared Signals receiver) is
+        // built once, before the first request is served, so concurrent requests
+        // share one object. A failure is kept: every request but /healthz is
+        // then answered 503.
         App? holder = null;
-        Exception? failed = null;
+        try { holder = getApp(); }
+        catch (Exception ex) { Console.Error.WriteLine("demo: not ready: " + ex); }
         try
         {
+            ServeOn(listener, holder);
+        }
+        finally
+        {
+            try { listener.Close(); } catch (Exception) { }
+            holder?.Stop();
+        }
+        return 0;
+    }
+
+    /// <summary>The accept loop: until the listener closes, each request is answered on the thread pool.</summary>
+    public static void ServeOn(HttpListener listener, App? holder)
+    {
         while (listener.IsListening)
         {
             HttpListenerContext ctx;
             try { ctx = listener.GetContext(); }
             catch (HttpListenerException) { break; }
             catch (ObjectDisposedException) { break; }
+            catch (InvalidOperationException) { break; }
+            // Each request is handled on the thread pool, so several users are
+            // served at once; the App's state is under its own lock.
+            ThreadPool.UnsafeQueueUserWorkItem(_ => Answer(ctx, holder), null);
+        }
+    }
+
+    static void Answer(HttpListenerContext ctx, App? holder)
+    {
+        try
+        {
             var path = ctx.Request.Url?.AbsolutePath ?? "/";
             if (path == "/healthz" && ctx.Request.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase))
             {
                 Write(ctx, 200, new List<HeaderField> { new("content-type", "text/plain") }, Encoding.UTF8.GetBytes("ok"));
-                continue;
-            }
-            if (holder == null && failed == null)
-            {
-                try { holder = getApp(); }
-                catch (Exception ex)
-                {
-                    failed = ex;
-                    Console.Error.WriteLine("demo: not ready: " + ex);
-                }
+                return;
             }
             if (holder == null)
             {
                 Write(ctx, 503, new List<HeaderField> { new("content-type", "text/plain") }, Encoding.UTF8.GetBytes("not ready; the reason is in the demo's log\n"));
-                continue;
+                return;
             }
             using var raw = new MemoryStream();
             ctx.Request.InputStream.CopyTo(raw);
@@ -512,13 +596,11 @@ public static class DemoHost
             var (status, fields, payload) = holder.Handle(ctx.Request.HttpMethod, target, headers, raw.ToArray());
             Write(ctx, status, fields, payload);
         }
-        }
-        finally
+        catch (Exception ex)
         {
-            try { listener.Close(); } catch (Exception) { }
-            holder?.Stop();
+            Console.Error.WriteLine("demo: " + ex.Message);
+            try { ctx.Response.Abort(); } catch (Exception) { }
         }
-        return 0;
     }
 
     static void StopListening(HttpListener listener)

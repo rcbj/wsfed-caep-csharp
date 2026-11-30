@@ -40,6 +40,19 @@ The generated certificate is `CN=wsfed-caep-csharp demo RP` (or `--cn`), `OU=` t
 
 **Plain http.** Federation metadata from a URL and every Shared Signals transmitter call (configuration, JWKS, stream, poll) use https. A plain `http://` URL is refused before any connection unless its host is loopback (`127.0.0.0/8`, `::1`, `localhost`), because metadata carries the signing keys and Shared Signals carry SETs and the bearer token. Redirects are not followed. A URL with userinfo is never loopback, and a URL holding whitespace or a control character is refused. The `WsFedException` keeps the fetch's code (`metadata`, `ssf`) and its message names the scheme and host only. There is no opt-out. The relying party's own realm and reply URL may stay http: they are never fetched.
 
+## Thread safety
+
+Build **one `RelyingParty` and one `SignalsReceiver` per process** and share them across every request thread. Each user's state (the pending request id, the login) belongs in that user's own session, never in a shared field.
+
+| Object | Shared across threads? | |
+|---|---|---|
+| `RelyingParty` | Yes | `Login`, `HandleReply`, `IsSignOutCleanup`, `Logout`, `RefreshMetadata` and `Decide` may run at once. An assertion is accepted once, whichever thread presents it. |
+| `IReplayCache` / `MemoryReplayCache` | Yes | `MemoryReplayCache` is per process. Several processes behind a load balancer pass their own `IReplayCache` over a shared store to `RelyingParty.Create` or `FromFile`; its `CheckAndRecord` must be one atomic insert-if-absent. |
+| `MemorySessionIndex` | Yes | Every member takes one lock. |
+| `SignalsReceiver` | Yes | `Track`, `Untrack`, `On`, `PollOnce`, `Start` and `Stop` may run at once. Concurrent `Start` calls start one poll; a `Stop` during `Start` wins. |
+| The back channel | Yes | One `HttpClient` per trust setting, reused for every call, its connections recycled every two minutes. `RefreshMetadata` and the receiver's calls block the calling thread; `RefreshMetadataAsync` does not. |
+| `Login`, `LoginRequest` | No | Values for one sign-in. |
+
 ## Tests
 
 ```bash
