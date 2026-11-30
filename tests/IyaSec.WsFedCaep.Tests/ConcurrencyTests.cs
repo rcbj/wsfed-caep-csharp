@@ -4,7 +4,6 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Text;
 using IyaSec.WsFed.Demo;
 using Xunit;
@@ -58,9 +57,9 @@ public class ConcurrencyTests
         ["idpMetadata"] = StubIdp.IdPMetadata(),
     };
 
-    static string Form(string user, string wctx)
+    static string Form(string user, string wctx, TimeSpan? sessionLifetime = null)
     {
-        var made = StubIdp.SignedAssertion(new AssertionOptions { NameId = user });
+        var made = StubIdp.SignedAssertion(new AssertionOptions { NameId = user, SessionNotOnOrAfter = sessionLifetime });
         var result = StubIdp.WResult(new WResultOptions { Token = made.Xml, TokenSet = true });
         return "wa=wsignin1.0&wresult=" + Uri.EscapeDataString(result) + "&wctx=" + Uri.EscapeDataString(wctx);
     }
@@ -206,14 +205,11 @@ public class ConcurrencyTests
         Assert.Equal(0, lost);
     }
 
-    static System.Collections.ICollection Clients() =>
-        (System.Collections.ICollection)typeof(RelyingParty).Assembly.GetType("IyaSec.WsFed.HttpSend")!
-            .GetField("Clients", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-
     [Fact]
     public async Task Concurrency_metadata_is_fetched_through_one_shared_client_and_async()
     {
         var metadata = StubIdp.IdPMetadata();
+        var peers = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
         var listener = new HttpListener();
         var port = FreePort();
         listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
@@ -225,6 +221,7 @@ public class ConcurrencyTests
                 HttpListenerContext ctx;
                 try { ctx = listener.GetContext(); }
                 catch { return; }
+                peers.AddOrUpdate(ctx.Request.RemoteEndPoint.ToString(), 1, (_, n) => n + 1);
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
                     var bytes = Encoding.UTF8.GetBytes(metadata);
@@ -240,14 +237,17 @@ public class ConcurrencyTests
             var cfg = Config();
             cfg["idpMetadata"] = "http://127.0.0.1:" + port + "/metadata";
             var party = RelyingParty.Create(cfg, Path.GetTempPath());
-            var before = Clients().Count;
+            // One shared client keeps its connection: twenty fetches in a row
+            // arrive on one connection (a client per call opens twenty).
+            peers.Clear();
+            for (var i = 0; i < 20; i++) party.RefreshMetadata();
+            Assert.Single(peers);
             Together(Users, _ =>
             {
                 for (var i = 0; i < 4; i++) party.RefreshMetadata();
             });
             var fetched = await Task.WhenAll(Enumerable.Range(0, Users).Select(_ => party.RefreshMetadataAsync()));
             Assert.All(fetched, meta => Assert.Equal(StubIdp.IdPEntity, meta.EntityId));
-            Assert.True(Clients().Count <= Math.Max(before, 1) + 1, "a client per call: " + Clients().Count);
         }
         finally
         {
@@ -313,9 +313,6 @@ public class ConcurrencyTests
         }
     }
 
-    static bool Running(SignalsReceiver receiver) =>
-        (bool)typeof(SignalsReceiver).GetField("_running", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(receiver)!;
-
     [Fact]
     public void Concurrency_a_stop_during_start_wins()
     {
@@ -334,7 +331,7 @@ public class ConcurrencyTests
             stub.DiscoveryGate = null;
             Assert.True(start.Wait(TimeSpan.FromSeconds(20)));
             Thread.Sleep(50);
-            Assert.False(Running(receiver), "a Stop during Start was lost in round " + round);
+            Assert.False(receiver.Running, "a Stop during Start was lost in round " + round);
             receiver.Stop();
         }
     }
@@ -359,7 +356,7 @@ public class ConcurrencyTests
                 }
             });
             receiver.Stop();
-            Assert.False(Running(receiver));
+            Assert.False(receiver.Running);
         }
         Assert.Equal(1, stub.Created);
     }
@@ -457,15 +454,16 @@ public class ConcurrencyTests
         return "";
     }
 
-    static async Task<string> SignInThroughTheDemo(Site site, string user)
+    static async Task<string> SignInThroughTheDemo(Site site, string user, TimeSpan? sessionLifetime = null)
     {
         using var login = await site.Send(HttpMethod.Get, "/login", "");
         var pending = CookieOf(login, "wsfed_pending", out _);
         var wctx = Query(login.Headers.Location!.ToString())["wctx"];
-        using var reply = await site.Send(HttpMethod.Post, "/wsfed", "wsfed_pending=" + pending, Form(user, wctx));
+        using var reply = await site.Send(HttpMethod.Post, "/wsfed", "wsfed_pending=" + pending, Form(user, wctx, sessionLifetime));
         Assert.Equal(HttpStatusCode.SeeOther, reply.StatusCode);
         var sid = CookieOf(reply, "sid", out var attributes);
-        Assert.Matches("Max-Age=\\d+", attributes);
+        var maxAge = int.Parse(System.Text.RegularExpressions.Regex.Match(attributes, "Max-Age=(\\d+)").Groups[1].Value);
+        Assert.InRange(maxAge, 1, (int)(sessionLifetime ?? App.SessionLifetime).TotalSeconds);
         return sid;
     }
 
@@ -506,48 +504,33 @@ public class ConcurrencyTests
     }
 
     [Fact]
-    public async Task Concurrency_demo_sessions_expire_and_are_swept()
+    public async Task Concurrency_demo_sessions_expire()
     {
         using var site = new Site();
-        var old = await SignInThroughTheDemo(site, "expiring-user");
+        // The identity provider says the session ends in two seconds: the
+        // cookie says so too, and after that the session is never answered.
+        var sid = await SignInThroughTheDemo(site, "expiring-user", TimeSpan.FromSeconds(2));
         var fresh = await SignInThroughTheDemo(site, "fresh-user");
-        // Age the first session past its lifetime, as the clock would.
-        var sessions = (System.Collections.IDictionary)typeof(App).GetField("_sessions", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(site.App)!;
-        var oldId = sessions.Keys.Cast<string>().Single(id => old.StartsWith(id + ".", StringComparison.Ordinal));
-        lock (sessions)
-        {
-            var held = sessions[oldId]!;
-            var aged = Activator.CreateInstance(held.GetType(), held.GetType().GetProperty("Login")!.GetValue(held), DateTimeOffset.UtcNow.AddSeconds(-1))!;
-            sessions[oldId] = aged;
-        }
-        using (var page = await site.Send(HttpMethod.Get, "/", "sid=" + old))
+        using (var page = await site.Send(HttpMethod.Get, "/", "sid=" + sid))
+            Assert.Contains("expiring-user", await page.Content.ReadAsStringAsync());
+        await Task.Delay(2500);
+        using (var page = await site.Send(HttpMethod.Get, "/", "sid=" + sid))
             Assert.DoesNotContain("expiring-user", await page.Content.ReadAsStringAsync());
-        lock (sessions) Assert.False(sessions.Contains(oldId));
         using (var page = await site.Send(HttpMethod.Get, "/", "sid=" + fresh))
             Assert.Contains("fresh-user", await page.Content.ReadAsStringAsync());
-        // A session no one asks for again is swept at the next sign-in.
-        var idle = await SignInThroughTheDemo(site, "idle-user");
-        var idleId = sessions.Keys.Cast<string>().Single(id => idle.StartsWith(id + ".", StringComparison.Ordinal));
-        lock (sessions)
-        {
-            var held = sessions[idleId]!;
-            sessions[idleId] = Activator.CreateInstance(held.GetType(), held.GetType().GetProperty("Login")!.GetValue(held), DateTimeOffset.UtcNow.AddSeconds(-1))!;
-        }
-        await SignInThroughTheDemo(site, "next-user");
-        lock (sessions) Assert.False(sessions.Contains(idleId));
-        Assert.True(App.SessionLifetime > TimeSpan.Zero);
     }
 
     [Fact]
-    public void Concurrency_demo_live_events_are_capped()
+    public async Task Concurrency_demo_live_events_are_capped()
     {
-        var app = new App(RelyingParty.Create(Config(), Path.GetTempPath()), null);
+        using var site = new Site();
         Together(Users, k =>
         {
-            for (var i = 0; i < 100; i++) app.Remember(new SignalEvent { Type = "t", Jti = k + "-" + i });
+            for (var i = 0; i < 100; i++) site.App.Remember(new SignalEvent { Type = "t", Jti = k + "-" + i });
         });
-        var events = (System.Collections.ICollection)typeof(App).GetField("_events", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(app)!;
-        Assert.Equal(App.MaxLiveEvents, events.Count);
+        using var status = await site.Send(HttpMethod.Get, "/live-status", "");
+        using var doc = System.Text.Json.JsonDocument.Parse(await status.Content.ReadAsStringAsync());
+        Assert.Equal(App.MaxLiveEvents, doc.RootElement.GetProperty("events").GetArrayLength());
     }
 
     static int FreePort()

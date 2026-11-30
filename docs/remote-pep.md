@@ -123,6 +123,7 @@ Add a `pep` section. The PEP is off unless it is present. A present value that i
 | `fallbackPollMs` | 300000 | `local`: the poll while the stream carries the event. |
 | `heartbeatIntervalMs` | 30000 | How often the PEP reports to iya-sts. |
 | `permitCacheMs` | 0 | `central` only, at most 60000. |
+| `permitCacheMaxEntries` | 10000 | The most Permits the `central` cache holds, from 1 to 1000000. The least recently used is evicted first. |
 | `supportedObligations` | `[]` | Obligation types the application discharges. |
 | `decisionRecords` | `true` | `local`: send each decision to the audit log. |
 | `tlsCa` | `idpCa`, when that PEM contains `-----BEGIN` | Trust anchors for iya-sts's TLS. |
