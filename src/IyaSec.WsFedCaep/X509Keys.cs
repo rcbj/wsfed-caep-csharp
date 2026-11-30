@@ -15,10 +15,28 @@ public sealed class KeyPair
     public RSA PrivateKey { get; init; } = null!;
 }
 
+/// <summary>What a generated certificate names: a common name, an organizational unit (empty: none) and a subjectAltName URI (empty: none).</summary>
+public sealed class CertificateName
+{
+    public string CommonName { get; init; } = "";
+    public string Unit { get; init; } = "";
+    public string Uri { get; init; } = "";
+}
+
 public static class X509Keys
 {
-    public static KeyPair CreateSelfSigned(string commonName, int days = 0, int bits = 0)
+    public static KeyPair CreateSelfSigned(string commonName, int days = 0, int bits = 0) =>
+        CreateSelfSigned(new CertificateName { CommonName = commonName }, days, bits);
+
+    /// <summary>
+    /// A self-signed certificate whose subject is <c>CN=</c> the common name and,
+    /// when given, <c>OU=</c> the unit, with <see cref="CertificateName.Uri"/> as a
+    /// subjectAltName URI when it is one: what <c>generate-keys</c> writes for a
+    /// relying party, as the Rust library's <c>CertificateName</c>.
+    /// </summary>
+    public static KeyPair CreateSelfSigned(CertificateName name, int days = 0, int bits = 0)
     {
+        var commonName = name.CommonName;
         if (days <= 0) days = 1095;
         if (bits == 0) bits = 3072;
         using var generated = RSA.Create(bits);
@@ -37,16 +55,17 @@ public static class X509Keys
             Seq(Oid("2.5.29.14"), Tlv(0x04, Tlv(0x04, keyId))),
             Seq(Oid("2.5.29.35"), Tlv(0x04, Seq(Tlv(0x80, keyId)))),
             Seq(Oid("2.5.29.19"), Tlv(0x01, new byte[] { 0xFF }), Tlv(0x04, Seq())),
-            Seq(Oid("2.5.29.15"), Tlv(0x01, new byte[] { 0xFF }), Tlv(0x04, Tlv(0x03, new byte[] { 0x05, 0xA0 })))
+            Seq(Oid("2.5.29.15"), Tlv(0x01, new byte[] { 0xFF }), Tlv(0x04, Tlv(0x03, new byte[] { 0x05, 0xA0 }))),
+            SubjectAltName(name.Uri)
         ));
         var sha256Rsa = Seq(Oid("1.2.840.113549.1.1.11"), new byte[] { 0x05, 0x00 });
         var tbs = Seq(
             Tlv(0xA0, Tlv(0x02, new byte[] { 0x02 })),
             Tlv(0x02, serial),
             sha256Rsa,
-            DerName(commonName),
+            DerName(commonName, name.Unit),
             Seq(DerTime(notBefore), DerTime(notAfter)),
-            DerName(commonName),
+            DerName(commonName, name.Unit),
             spki,
             extensions
         );
@@ -130,7 +149,23 @@ public static class X509Keys
         return Tlv(0x18, Encoding.ASCII.GetBytes(iso));
     }
 
-    static byte[] DerName(string commonName) => Seq(Tlv(0x31, Seq(Oid("2.5.4.3"), Tlv(0x0C, Encoding.UTF8.GetBytes(commonName)))));
+    static byte[] DerName(string commonName, string unit)
+    {
+        var cn = Tlv(0x31, Seq(Oid("2.5.4.3"), Tlv(0x0C, Encoding.UTF8.GetBytes(commonName))));
+        if (string.IsNullOrEmpty(unit)) return Seq(cn);
+        return Seq(cn, Tlv(0x31, Seq(Oid("2.5.4.11"), Tlv(0x0C, Encoding.UTF8.GetBytes(unit)))));
+    }
+
+    /// <summary>The subjectAltName extension naming <paramref name="uri"/>, or nothing when it is not a URI.</summary>
+    static byte[] SubjectAltName(string uri)
+    {
+        if (!IsSanUri(uri)) return Array.Empty<byte>();
+        return Seq(Oid("2.5.29.17"), Tlv(0x04, Seq(Tlv(0x86, Encoding.ASCII.GetBytes(uri)))));
+    }
+
+    /// <summary>An IA5 URI with a scheme: no whitespace, ASCII only.</summary>
+    public static bool IsSanUri(string? uri) =>
+        !string.IsNullOrEmpty(uri) && uri.Contains(':') && uri.All(c => c > ' ' && c < 0x7F);
 
     static byte[] Join(params byte[][] parts)
     {

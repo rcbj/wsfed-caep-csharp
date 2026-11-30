@@ -7,7 +7,9 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.WsFed.Demo;
 
@@ -131,8 +133,12 @@ public sealed class App
             ["receiver"] = state,
             ["events"] = events,
         };
+#if IYA_PEP
         var pep = EmbeddedPep.StatusMap(Party.Pep);
         if (pep != null) body["pep"] = pep;
+#else
+        body["pep"] = new Dictionary<string, object?> { ["enabled"] = false, ["why"] = NoPep };
+#endif
         return (200, new List<HeaderField> { new("content-type", "application/json"), new("cache-control", "no-store") }, JsonSerializer.SerializeToUtf8Bytes(body));
     }
 
@@ -298,8 +304,10 @@ public sealed class App
     {
         try { Receiver?.Stop(); }
         catch (Exception ex) { Console.Error.WriteLine("ssf: stop: " + ex.Message); }
+#if IYA_PEP
         try { Party.Pep?.Stop(); }
         catch (Exception ex) { Console.Error.WriteLine("pep: stop: " + ex.Message); }
+#endif
     }
 
     (int, List<HeaderField>, byte[]) Enforce(Req req, string resourceType, string resourceId)
@@ -311,6 +319,12 @@ public sealed class App
             var unsigned = Shell("<h1>Sign in</h1><p>Sign in to continue.</p>", null);
             return (401, new List<HeaderField> { new("content-type", "text/html; charset=utf-8") }, Encoding.UTF8.GetBytes(unsigned));
         }
+#if !IYA_PEP
+        // Built without the embedded PEP: nothing can be decided, and only a
+        // Permit is ever a 200.
+        var unbuilt = "<h1>No decision</h1><p class=\"problem\">" + NoPep + ".</p>";
+        return (403, new List<HeaderField> { new("content-type", "text/html; charset=utf-8"), new("cache-control", "no-store") }, Encoding.UTF8.GetBytes(Shell(unbuilt, who)));
+#else
         var action = resourceType == "order" && req.Method != "GET" ? "write" : "read";
         var access = EmbeddedPep.AccessOf(action, resourceType, resourceId);
         var decision = Receiver == null
@@ -345,7 +359,10 @@ public sealed class App
         }
         var headers = new List<HeaderField> { new("content-type", "text/html; charset=utf-8"), new("cache-control", "no-store") };
         return (decision.HttpStatus, headers, Encoding.UTF8.GetBytes(Shell(body, who)));
+#endif
     }
+
+    const string NoPep = "this demo was built without the embedded PEP (-p:IyaPep=true)";
 
     // For a signed-in browser only, like the page that shows it (as the Rust demo).
     (int, List<HeaderField>, byte[]) PepStatus(Req req)
@@ -354,10 +371,14 @@ public sealed class App
         if (req.Sid != "") { lock (_sessions) _sessions.TryGetValue(req.Sid, out who); }
         if (who == null)
             return (401, new List<HeaderField> { new("content-type", "text/plain; charset=utf-8"), new("cache-control", "no-store") }, Encoding.UTF8.GetBytes("sign in first"));
+#if IYA_PEP
         var status = EmbeddedPep.StatusMap(Party.Pep);
         var body = status == null
             ? new Dictionary<string, object?> { ["configured"] = false }
             : status;
+#else
+        var body = new Dictionary<string, object?> { ["configured"] = false, ["enabled"] = false, ["why"] = NoPep };
+#endif
         return (200, new List<HeaderField> { new("content-type", "application/json"), new("cache-control", "no-store") }, JsonSerializer.SerializeToUtf8Bytes(body));
     }
 
@@ -521,36 +542,8 @@ public static class DemoHost
         ctx.Response.Close();
     }
 
-    public static (string realm, string reply) EndpointsFor(string realm, string reply, string publicUrl, bool given, int port)
-    {
-        if (given && publicUrl != "") return (MoveOrigin(realm, publicUrl), MoveOrigin(reply, publicUrl));
-        if (port > 0) return (OnPort(realm, port), OnPort(reply, port));
-        return (realm, reply);
-    }
-
-    static bool Loopback(string host)
-    {
-        host = host.Trim().TrimStart('[').TrimEnd(']');
-        return host == "localhost" || host == "127.0.0.1" || host == "::1";
-    }
-
-    static string OnPort(string raw, int port)
-    {
-        if (!Uri.TryCreate(raw, UriKind.Absolute, out var parsed)) return raw;
-        if (!Loopback(parsed.Host)) return raw;
-        var bare = parsed.Host.TrimStart('[').TrimEnd(']');
-        var host = bare.Contains(':') ? "[" + bare + "]:" + port : bare + ":" + port;
-        return parsed.Scheme + "://" + host + parsed.AbsolutePath + parsed.Query + parsed.Fragment;
-    }
-
-    static string MoveOrigin(string value, string publicUrl)
-    {
-        var text = publicUrl.EndsWith('/') ? publicUrl : publicUrl + "/";
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var baseUrl)) return value;
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var next)) return value;
-        var builder = new UriBuilder(next) { Scheme = baseUrl.Scheme, Host = baseUrl.Host, Port = baseUrl.Port };
-        return builder.Uri.ToString();
-    }
+    public static (string realm, string reply) EndpointsFor(string realm, string reply, string publicUrl, bool given, int port) =>
+        Endpoints.For(realm, reply, publicUrl, given, port);
 
     public static (RelyingParty party, Dictionary<string, object?> raw) LoadParty(string path, int port, string publicUrl, bool given)
     {
@@ -593,14 +586,13 @@ public static class DemoHost
                 var app = new App(party, null);
                 var ssfBlock = raw.GetValueOrDefault("ssf") as Dictionary<string, object?>;
                 var transmitterOf = ssfBlock?.GetValueOrDefault("transmitter") as string ?? "";
-                var hasClient = party.Config.SsfClientCertificate != "" && party.Config.SsfClientKey != "";
-                var hasRpKey = party.Config.PrivateKey != null && party.Config.Certificate != null;
+                var tlsClient = party.Config.SsfTlsClient();
                 if (raw.GetValueOrDefault("signals") is false) app.SetReceiverState("not configured (signals are off)");
                 else if (transmitterOf == "") app.SetReceiverState("not configured (no ssf block in the configuration file)");
-                else if (!hasClient && !hasRpKey) app.SetReceiverState("not running: no TLS client identity (ssf.clientCertificate and ssf.clientKey, or the relying party's key pair)");
+                else if (tlsClient == null) app.SetReceiverState("not running: no TLS client identity (ssf.clientCertificate and ssf.clientKey, or the relying party's key pair)");
                 if (raw.GetValueOrDefault("signals") is not false)
                 {
-                    if (ssfBlock is Dictionary<string, object?> ssf && ssf.GetValueOrDefault("transmitter") is string transmitter && transmitter != "" && (hasClient || hasRpKey))
+                    if (ssfBlock is Dictionary<string, object?> ssf && ssf.GetValueOrDefault("transmitter") is string transmitter && transmitter != "" && tlsClient is { } client)
                     {
                         if (ssf.ContainsKey("addSubjects") && ssf["addSubjects"] is not bool)
                             throw new WsFedException("config", "ssf.addSubjects must be true or false");
@@ -610,20 +602,13 @@ public static class DemoHost
                         else if (ssf.GetValueOrDefault("pollIntervalMs") is double d && d > 0) interval = (int)d;
                         try
                         {
-                            var opts = new ReceiverOptions { PollIntervalMs = interval, AddSubjects = addSubjects, Pep = party.Pep };
+                            var opts = new ReceiverOptions { PollIntervalMs = interval, AddSubjects = addSubjects };
+#if IYA_PEP
+                            opts.Pep = party.Pep;
+#endif
                             if (!string.IsNullOrEmpty(party.Config.IdPCa)) opts.Ca = party.Config.IdPCa;
-                            if (hasClient)
-                            {
-                                opts.Cert = party.Config.SsfClientCertificate;
-                                opts.Key = party.Config.SsfClientKey;
-                            }
-                            else
-                            {
-                                opts.Cert = Pem("CERTIFICATE", party.Config.Certificate!.RawData);
-                                opts.Key = party.Config.PrivateKeyPem != ""
-                                    ? party.Config.PrivateKeyPem
-                                    : Pem("PRIVATE KEY", party.Config.PrivateKey!.ExportPkcs8PrivateKey());
-                            }
+                            opts.Cert = client.Certificate;
+                            opts.Key = client.Key;
                             var receiver = new SignalsReceiver(transmitter, (ids, _) =>
                             {
                                 foreach (var id in ids) app.Drop(id);
@@ -657,7 +642,6 @@ public static class DemoHost
         }
     }
 
-    static string Pem(string label, byte[] der) => new string(PemEncoding.Write(label, der)) + "\n";
 
     static (string url, bool given) PublicUrl(string[] argv)
     {

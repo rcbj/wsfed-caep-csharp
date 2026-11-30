@@ -5,7 +5,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.WsFed;
 
@@ -266,8 +268,10 @@ public sealed class ReceiverOptions
     public ISignalsLog? Log { get; set; }
     /// <summary>Add Subject and Remove Subject. On unless the caller sets false.</summary>
     public bool AddSubjects { get; set; } = true;
+#if IYA_PEP
     /// <summary>The embedded PEP, when the receiver should keep its stream state.</summary>
     public IyaSec.IyaPep.Pep? Pep { get; set; }
+#endif
 }
 
 public static class Jws
@@ -370,8 +374,10 @@ public sealed class SignalsReceiver
     readonly int _maxEvents;
     readonly ISignalsLog _log;
     readonly bool _addSubjects;
+#if IYA_PEP
     readonly IyaSec.IyaPep.Pep? _pep;
     IyaSec.IyaPep.EventStream? _pepStream;
+#endif
     readonly object _health = new();
     long _subjectsAdded;
     long _subjectsRemoved;
@@ -419,6 +425,7 @@ public sealed class SignalsReceiver
         _maxEvents = opts.MaxEvents == 0 ? 50 : opts.MaxEvents;
         _log = opts.Log ?? new ConsoleLog();
         _addSubjects = opts.AddSubjects;
+#if IYA_PEP
         Pep? kept = null;
         if (opts.Pep != null)
         {
@@ -447,6 +454,7 @@ public sealed class SignalsReceiver
             }
         }
         _pep = kept;
+#endif
     }
 
     public Dictionary<string, object?>? Stream { get { lock (_gate) return _stream; } }
@@ -502,6 +510,7 @@ public sealed class SignalsReceiver
         var stream = EnsureStream();
         var delivery = stream.GetValueOrDefault("delivery") as Dictionary<string, object?>;
         if (Str(delivery, "endpoint_url") == "") throw new WsFedException("ssf", "the stream has no poll endpoint_url");
+#if IYA_PEP
         EventStream? reported = null;
         if (_pep != null)
         {
@@ -515,11 +524,14 @@ public sealed class SignalsReceiver
             reported = carried ? EventStream.Requested : EventStream.Excluded;
             ReportPepStream(reported);
         }
+#endif
         var started = false;
         lock (_gate)
         {
             _stream = stream;
+#if IYA_PEP
             if (reported != null) _pepStream = reported;
+#endif
             if (_running) return;
             _running = true;
             started = true;
@@ -531,6 +543,7 @@ public sealed class SignalsReceiver
         }
         // The application itself is a subject for the life of the receiver.
         // A person is added at sign-in and removed when their last sign-in ends.
+#if IYA_PEP
         if (started && _addSubjects && _pep != null)
         {
             string? application = null;
@@ -539,11 +552,14 @@ public sealed class SignalsReceiver
             if (!string.IsNullOrEmpty(application))
                 SendSubject(true, new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = application });
         }
+#else
+        _ = started;
+#endif
     }
 
     public void Stop()
     {
-        ReportPepStream(_pep != null ? EventStream.Down : null);
+        ReportPepDown();
         Task? loop;
         lock (_gate)
         {
@@ -552,6 +568,29 @@ public sealed class SignalsReceiver
             loop = _loop;
         }
         try { loop?.Wait(TimeSpan.FromSeconds(20)); } catch (AggregateException) { }
+    }
+
+    /// <summary>
+    /// Asks the transmitter for a verification event on this stream (SSF 1.0
+    /// section 8.1.4). The event arrives on the stream like any other,
+    /// carrying <paramref name="state"/> back when one was given. Needs a
+    /// started receiver.
+    /// </summary>
+    public void Verify(string state = "")
+    {
+        string endpoint;
+        string streamId;
+        lock (_gate)
+        {
+            endpoint = Str(_config, "verification_endpoint");
+            streamId = Str(_stream, "stream_id");
+        }
+        if (endpoint == "") throw new WsFedException("ssf", "the transmitter publishes no verification_endpoint");
+        if (streamId == "") throw new WsFedException("ssf", "the receiver has no stream yet: start it first");
+        var body = new Dictionary<string, object?> { ["stream_id"] = streamId };
+        if (!string.IsNullOrEmpty(state)) body["state"] = state;
+        var (status, _) = Call("POST", endpoint, body);
+        if (status != 200 && status != 204) throw new WsFedException("ssf", "verification answered " + status);
     }
 
     void Loop(CancellationToken token)
@@ -604,11 +643,11 @@ public sealed class SignalsReceiver
         try
         {
             current.Result = PollNow();
-            ReportPepStream(_pepStream);
+            ReportPepCurrent();
         }
         catch (Exception ex)
         {
-            ReportPepStream(_pep != null ? EventStream.Down : null);
+            ReportPepDown();
             current.Error = ex;
         }
         finally
@@ -967,6 +1006,11 @@ public sealed class SignalsReceiver
         }
     }
 
+#if IYA_PEP
+    void ReportPepDown() => ReportPepStream(_pep != null ? EventStream.Down : null);
+
+    void ReportPepCurrent() => ReportPepStream(_pepStream);
+
     void ReportPepStream(EventStream? state)
     {
         if (_pep == null || state == null) return;
@@ -979,6 +1023,16 @@ public sealed class SignalsReceiver
         if (stream.GetValueOrDefault(name) is not List<object?> listed) return false;
         return listed.Any(item => (item?.ToString() ?? "") == Pep.PoliciesChangedEvent);
     }
+#else
+    // Without the embedded PEP (-p:IyaPep=true) there is no PEP to tell about the stream.
+    void ReportPepDown()
+    {
+    }
+
+    void ReportPepCurrent()
+    {
+    }
+#endif
 
     static List<string>? EventNames(object? value)
     {

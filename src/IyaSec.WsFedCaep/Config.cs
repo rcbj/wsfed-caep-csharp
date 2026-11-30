@@ -28,10 +28,34 @@ public sealed class Resolved
     /// <summary>The realm-issued Shared Signals TLS client certificate, when both ssf members are set.</summary>
     public string SsfClientCertificate { get; set; } = "";
     public string SsfClientKey { get; set; } = "";
+
+    /// <summary>
+    /// The certificate chain and private key (PEM) the Shared Signals receiver
+    /// authenticates with at the transmitter (mutual TLS):
+    /// <c>ssf.clientCertificate</c> and <c>ssf.clientKey</c> when the
+    /// configuration gives them (iya-sts's install script has the realm issue
+    /// them), else the relying party's own <c>certificate</c> and
+    /// <c>privateKey</c>. Null when there is neither. As Rust's
+    /// <c>Resolved::ssf_tls_client</c>.
+    /// </summary>
+    public (string Certificate, string Key)? SsfTlsClient()
+    {
+        if (SsfClientCertificate != "" && SsfClientKey != "") return (SsfClientCertificate, SsfClientKey);
+        if (Certificate == null || PrivateKey == null) return null;
+        var cert = new string(PemEncoding.Write("CERTIFICATE", Certificate.RawData)) + "\n";
+        var key = PrivateKeyPem != "" ? PrivateKeyPem : new string(PemEncoding.Write("PRIVATE KEY", PrivateKey.ExportPkcs8PrivateKey())) + "\n";
+        return (cert, key);
+    }
 }
 
 public static class WsfedConfig
 {
+    /// <summary>
+    /// The refusal of a <c>pep</c> section by a build without the embedded PEP
+    /// (the Rust crate's <c>pep</c> feature is <c>-p:IyaPep=true</c> here).
+    /// </summary>
+    public const string PepNotBuilt = "pep is configured, and this build has no embedded PEP (build IyaSec.WsFedCaep with -p:IyaPep=true; see docs/remote-pep.md)";
+
     public static Resolved Resolve(IDictionary<string, object?>? config, string? baseDir)
     {
         if (config == null) throw new WsFedException("config", "the configuration must be an object");
@@ -120,12 +144,19 @@ public static class WsfedConfig
         }
         if (config.TryGetValue("pep", out var pepRaw) && pepRaw != null)
         {
+#if !IYA_PEP
+            // Refused rather than ignored, as the Rust crate without its `pep`
+            // feature: a build without the PEP would otherwise run with every
+            // decision the section asked for silently missing.
+            throw new WsFedException("config", PepNotBuilt);
+#else
             if (pepRaw is not Dictionary<string, object?> pepSection)
                 throw new WsFedException("config", "pep must be an object");
             var section = new Dictionary<string, object?>(pepSection, StringComparer.Ordinal);
             if (section.TryGetValue("assertionKey", out var assertionKey) && assertionKey is string keyPath)
                 section["assertionKey"] = AssertionKeyPath(keyPath, baseDir);
             resolved.Pep = section;
+#endif
         }
         return resolved;
     }

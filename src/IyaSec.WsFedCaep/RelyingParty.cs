@@ -3,7 +3,9 @@
 
 using System.Security.Cryptography;
 using System.Text;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.WsFed;
 
@@ -41,8 +43,16 @@ public sealed class RelyingParty
 
     public Resolved Config { get; }
     public IdPMetadata? Idp { get; private set; }
+    /// <summary>Whether this build carries the embedded PEP (<c>-p:IyaPep=true</c>).</summary>
+#if IYA_PEP
+    public const bool PepBuilt = true;
+#else
+    public const bool PepBuilt = false;
+#endif
+#if IYA_PEP
     /// <summary>The embedded PEP, when the configuration has a pep section.</summary>
     public Pep? Pep { get; private set; }
+#endif
     readonly MemoryReplayCache _replay = new();
 
     RelyingParty(Resolved config) { Config = config; }
@@ -63,6 +73,7 @@ public sealed class RelyingParty
         return party;
     }
 
+#if IYA_PEP
     void StartPep()
     {
         var issuer = Idp == null || string.IsNullOrEmpty(Idp.EntityId) ? "" : Idp.EntityId;
@@ -112,6 +123,13 @@ public sealed class RelyingParty
             return Decision.Unavailable(EmbeddedPep.Detail(ex));
         }
     }
+#else
+    // Without the embedded PEP a pep section never gets this far: the
+    // configuration refuses it (WsfedConfig.PepNotBuilt).
+    void StartPep()
+    {
+    }
+#endif
 
     public IdPMetadata RefreshMetadata()
     {

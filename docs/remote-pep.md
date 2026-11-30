@@ -83,7 +83,18 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 ## Dependency
 
-`IyaSec.WsFedCaep` and the demo both `PackageReference` `IyaSec.IyaPep` 0.1.0. The package is not on nuget.org. `nuget.config` names `/nupkg` beside nuget.org. The Dockerfile `test` stage and the demo build stage each install git, clone `https://github.com/rcbj/iya-pep-csharp.git`, check out `79cee5a8908fdcc5e08d0fcedceb60b582f79692`, and `dotnet pack -p:IsPackable=true -o /nupkg`. The package's own project has `IsPackable=false`; the property on the command still produces the nupkg. A missing package fails restore. This library stays on `develop` until that package is published, because a merge to `main` publishes `IyaSec.WsFedCaep`.
+The PEP is optional, as the Rust crate's `pep` feature is:
+
+- **A plain build has no PEP.** `dotnet build` needs nothing beyond nuget.org. A configuration with a `pep` section is refused when it is resolved: `pep is configured, and this build has no embedded PEP (build IyaSec.WsFedCaep with -p:IyaPep=true; see docs/remote-pep.md)` (`WsfedConfig.PepNotBuilt`). A `pep: null` is no section. `RelyingParty.PepBuilt` says which build this is. Without the PEP, `RelyingParty.Pep`, `Decide` and `DecideSession` do not exist.
+- **`-p:IyaPep=true` builds it in** (the `IYA_PEP` constant, `Directory.Build.props`), against `IyaSec.IyaPep` packed from [iya-pep-csharp](https://github.com/rcbj/iya-pep-csharp) at the commit `iya-pep.commit` names. The pin is a full SHA, never a branch.
+
+  ```sh
+  sh scripts/pack_iya_pep.sh iya-pep.commit /nupkg
+  dotnet build -p:IyaPep=true
+  ```
+
+  `nuget.config` lets `IyaSec.IyaPep` come only from `/nupkg`, never from nuget.org.
+- **The images and the release build with it.** The test image runs the suite twice: with the PEP, where none of its tests is skipped, and then without it, where a `pep` section must be refused. The demo image is built with the PEP. `publish.yml` packs `IyaSec.IyaPep` the same way and packs this library with `-p:IyaPep=true`. The package carries `IyaSec.IyaPep.dll` in its own `lib` folder rather than depending on a package nuget.org does not serve.
 
 JSON members are camelCase (`pdpUrl`, `assertionKey`, `pollIntervalMs`).
 
@@ -143,7 +154,7 @@ The relying-party key pair, the PEP assertion key and the Shared Signals TLS cli
 
 `scripts/configure_iya_sts.py` issues `ssf.clientCertificate` and `ssf.clientKey` with `POST /admin-api/applications/issue-tls-client-certificate` (`keyAlg` `ec-p256`). The label is `wsfed-caep-csharp relying party` plus the reply URL, or the realm when there is no reply URL. The realm sets the certificate's common name to the application identifier, which is the URL the relying party is registered at. The API has no CN parameter, so the certificate is never `CN=localhost` and the label cannot force a different CN. The one-time password that opens the issued key is not printed. The key file is mode 0600.
 
-`wsfed-caep generate-keys` names the relying party's own certificate `wsfed-caep-csharp relying party` plus the realm, cut at 64 characters. That certificate is not the Shared Signals client certificate.
+`wsfed-caep generate-keys` names the relying party's own certificate `CN=wsfed-caep-csharp demo RP` (or `--cn`), `OU=` the realm (cut at 64 characters), with the realm as a subjectAltName URI. The realm is `--realm`, else the configuration's, moved as the demo moves it: `--public-url` or `PUBLIC_URL` replaces its origin, else `PORT` replaces a loopback port. That certificate is the Shared Signals client certificate only when the configuration names no `ssf.clientCertificate`.
 
 ## The demo
 
@@ -151,7 +162,7 @@ The relying-party key pair, the PEP assertion key and the Shared Signals TLS cli
 
 The status map is `name`, `mode`, `application`, `registered`, `running`, `holdsPolicy`, `policyCount`, `syncToken`, `decisions`, `allowed`, `refused`, `unavailable`, `keyThumbprint`, `lastError`, `pdpUrl`, `eventStream`, `eventsReceived`, `catalogueSubjectProperties`. A status that cannot be read is `{error: status could not be read}`.
 
-The demo prefers `ssf.clientCertificate` and `ssf.clientKey` when both are set, and otherwise the relying party's certificate and private key. It stops the receiver and the PEP on shutdown.
+The demo takes its TLS client identity from `Resolved.SsfTlsClient()`: `ssf.clientCertificate` and `ssf.clientKey` when both are set, and otherwise the relying party's certificate and private key. `SignalsReceiver.Verify(state)` asks the transmitter for an SSF 1.0 section 8.1.4 verification event on the stream. It stops the receiver and the PEP on shutdown.
 
 ## Live sign-in
 
