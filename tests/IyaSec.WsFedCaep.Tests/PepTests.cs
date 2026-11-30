@@ -261,6 +261,13 @@ public class PepTests
         Assert.Contains("Order 42", unsignedPage);
         Assert.Contains("Attribute-protected", unsignedPage);
 
+        // The PEP status is for a signed-in browser only, as in the Rust demo.
+        var signedOut = app.Handle("GET", "/pep-status", new Dictionary<string, string>(), Array.Empty<byte>());
+        Assert.Equal(401, signedOut.status);
+        Assert.Equal("sign in first", Encoding.UTF8.GetString(signedOut.body));
+        var forged = app.Handle("GET", "/pep-status", new Dictionary<string, string> { ["cookie"] = "sid=not-a-session" }, Array.Empty<byte>());
+        Assert.Equal(401, forged.status);
+
         var login = app.Handle("GET", "/login", new Dictionary<string, string>(), Array.Empty<byte>());
         Assert.Equal(302, login.status);
         var location = Field(login.headers, "location");
@@ -284,7 +291,8 @@ public class PepTests
         Assert.Equal(403, order.status);
         Assert.Contains("no pep section is configured", orderPage);
         Assert.Contains("could not decide", orderPage);
-        var status = app.Handle("GET", "/pep-status", new Dictionary<string, string>(), Array.Empty<byte>());
+        var status = app.Handle("GET", "/pep-status", new Dictionary<string, string> { ["cookie"] = "sid=" + sid }, Array.Empty<byte>());
+        Assert.Equal(200, status.status);
         Assert.Contains("\"configured\":false", Encoding.UTF8.GetString(status.body).Replace(" ", ""));
     }
 

@@ -168,7 +168,7 @@ public sealed class App
             ["PUT /orders/42"] = req => Enforce(req, "order", "42"),
             ["PATCH /orders/42"] = req => Enforce(req, "order", "42"),
             ["DELETE /orders/42"] = req => Enforce(req, "order", "42"),
-            ["GET /pep-status"] = _ => PepStatus(),
+            ["GET /pep-status"] = PepStatus,
         };
         // The reply path takes the sign-in response (POST) and wsignoutcleanup1 (any method).
         routes["POST " + _replyPath] = req => SignOutCleanup(req) ?? Reply(req);
@@ -347,8 +347,13 @@ public sealed class App
         return (decision.HttpStatus, headers, Encoding.UTF8.GetBytes(Shell(body, who)));
     }
 
-    (int, List<HeaderField>, byte[]) PepStatus()
+    // For a signed-in browser only, like the page that shows it (as the Rust demo).
+    (int, List<HeaderField>, byte[]) PepStatus(Req req)
     {
+        Login? who = null;
+        if (req.Sid != "") { lock (_sessions) _sessions.TryGetValue(req.Sid, out who); }
+        if (who == null)
+            return (401, new List<HeaderField> { new("content-type", "text/plain; charset=utf-8"), new("cache-control", "no-store") }, Encoding.UTF8.GetBytes("sign in first"));
         var status = EmbeddedPep.StatusMap(Party.Pep);
         var body = status == null
             ? new Dictionary<string, object?> { ["configured"] = false }
