@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using IyaSec.IyaPep;
 
 namespace IyaSec.WsFed.Demo;
 
@@ -122,14 +124,16 @@ public sealed class App
             events = _events.Select(item => new Dictionary<string, string> { ["type"] = item.Type, ["jti"] = item.Jti }).ToList();
             state = _receiverState;
         }
-        var body = JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?>
+        var body = new Dictionary<string, object?>
         {
             ["signedIn"] = who != null,
-            ["subject"] = who?.NameId,
+            ["subject"] = who == null ? null : DisplayName(who),
             ["receiver"] = state,
             ["events"] = events,
-        });
-        return (200, new List<HeaderField> { new("content-type", "application/json"), new("cache-control", "no-store") }, body);
+        };
+        var pep = EmbeddedPep.StatusMap(Party.Pep);
+        if (pep != null) body["pep"] = pep;
+        return (200, new List<HeaderField> { new("content-type", "application/json"), new("cache-control", "no-store") }, JsonSerializer.SerializeToUtf8Bytes(body));
     }
 
     string Pending(string value, int age)
@@ -158,6 +162,13 @@ public sealed class App
             ["GET /FederationMetadata/2007-06/FederationMetadata.xml"] = _ => (200, new List<HeaderField> { new("content-type", "application/samlmetadata+xml") }, Encoding.UTF8.GetBytes(Party.MetadataXml())),
             ["GET /"] = HomePage,
             ["GET /styles.css"] = _ => (200, new List<HeaderField> { new("content-type", "text/css") }, Encoding.UTF8.GetBytes(Styles)),
+            ["GET /attribute-protected"] = req => Enforce(req, "attribute-protected", "attr1"),
+            ["GET /orders/42"] = req => Enforce(req, "order", "42"),
+            ["POST /orders/42"] = req => Enforce(req, "order", "42"),
+            ["PUT /orders/42"] = req => Enforce(req, "order", "42"),
+            ["PATCH /orders/42"] = req => Enforce(req, "order", "42"),
+            ["DELETE /orders/42"] = req => Enforce(req, "order", "42"),
+            ["GET /pep-status"] = _ => PepStatus(),
         };
         // The reply path takes the sign-in response (POST) and wsignoutcleanup1 (any method).
         routes["POST " + _replyPath] = req => SignOutCleanup(req) ?? Reply(req);
@@ -198,7 +209,7 @@ public sealed class App
     {
         try
         {
-            var request = Party.Login(new LoginOptions { RelayState = "/" });
+            var request = Party.Login(new LoginOptions { RelayState = "/", ForceAuthn = PromptLogin(req.Target) });
             return (302, new List<HeaderField>
             {
                 new("location", request.Url),
@@ -278,9 +289,148 @@ public sealed class App
         if (req.Sid != "") { lock (_sessions) _sessions.TryGetValue(req.Sid, out who); }
         var page = "<p><a href=\"/login\">Sign in with WS-Federation</a></p>";
         if (who != null)
-            page = "<p>Signed in as <strong>" + Esc(who.NameId) + "</strong> by " + Esc(who.Issuer) + ".</p><form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
-        var html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>WS-Federation</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><main>" + page + "</main></body></html>";
-        return (200, new List<HeaderField> { new("content-type", "text/html; charset=utf-8") }, Encoding.UTF8.GetBytes(html));
+            page = "<p>Signed in as <strong>" + Esc(DisplayName(who)) + "</strong> by " + Esc(who.Issuer) + ".</p><form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
+        return (200, new List<HeaderField> { new("content-type", "text/html; charset=utf-8") }, Encoding.UTF8.GetBytes(Shell(page, who)));
+    }
+
+    /// <summary>Stops the receiver and the embedded PEP. Safe when either was never started.</summary>
+    public void Stop()
+    {
+        try { Receiver?.Stop(); }
+        catch (Exception ex) { Console.Error.WriteLine("ssf: stop: " + ex.Message); }
+        try { Party.Pep?.Stop(); }
+        catch (Exception ex) { Console.Error.WriteLine("pep: stop: " + ex.Message); }
+    }
+
+    (int, List<HeaderField>, byte[]) Enforce(Req req, string resourceType, string resourceId)
+    {
+        Login? who = null;
+        if (req.Sid != "") { lock (_sessions) _sessions.TryGetValue(req.Sid, out who); }
+        if (who == null)
+        {
+            var unsigned = Shell("<h1>Sign in</h1><p>Sign in to continue.</p>", null);
+            return (401, new List<HeaderField> { new("content-type", "text/html; charset=utf-8") }, Encoding.UTF8.GetBytes(unsigned));
+        }
+        var action = resourceType == "order" && req.Method != "GET" ? "write" : "read";
+        var access = EmbeddedPep.AccessOf(action, resourceType, resourceId);
+        var decision = Receiver == null
+            ? Party.Decide(who, access)
+            : Party.DecideSession(Receiver, req.Sid, who, access);
+        string body;
+        if (decision.IsPermit)
+        {
+            if (resourceType == "order")
+            {
+                var note = decision.Obligations.Count == 0 ? "" : "<p><small>" + decision.Obligations.Count + " obligation(s) to discharge.</small></p>";
+                body = "<h1>Order " + Esc(resourceId) + "</h1><p>The PEP permitted <code>" + Esc(action) + "</code>.</p>" + note;
+            }
+            else
+            {
+                body = "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>" +
+                    "<p><small>The demo application's policy permits <code>read</code> on <code>attribute-protected</code> " +
+                    "when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts's PIP for it: " +
+                    "it is not in your security token.</small></p>";
+            }
+        }
+        else if (decision.Kind == DecisionKind.Deny)
+        {
+            var reason = Esc(decision.Why);
+            body = resourceType == "order"
+                ? "<h1>Not allowed</h1><p class=\"problem\">The PEP denied <code>" + Esc(action) + "</code> on order " + Esc(resourceId) + ": " + reason + "</p>"
+                : "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + reason + "</p>";
+        }
+        else
+        {
+            body = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + Esc(decision.Why) + "</p>";
+        }
+        var headers = new List<HeaderField> { new("content-type", "text/html; charset=utf-8"), new("cache-control", "no-store") };
+        return (decision.HttpStatus, headers, Encoding.UTF8.GetBytes(Shell(body, who)));
+    }
+
+    (int, List<HeaderField>, byte[]) PepStatus()
+    {
+        var status = EmbeddedPep.StatusMap(Party.Pep);
+        var body = status == null
+            ? new Dictionary<string, object?> { ["configured"] = false }
+            : status;
+        return (200, new List<HeaderField> { new("content-type", "application/json"), new("cache-control", "no-store") }, JsonSerializer.SerializeToUtf8Bytes(body));
+    }
+
+    string Shell(string main, Login? who)
+    {
+        var nav = "<nav class=\"site-nav\" aria-label=\"Demo pages\">" +
+            "<a href=\"/\">Home</a>" +
+            "<a href=\"/orders/42\">Order 42</a>" +
+            "<a href=\"/attribute-protected\">Attribute-protected</a>" +
+            "</nav>";
+        var menu = who == null ? "" : UserMenu(who);
+        return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+            "<title>WS-Federation</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body>" +
+            "<header class=\"topbar\"><a href=\"/\">wsfed-caep demo</a>" + nav + menu + "</header>" +
+            "<main>" + main + "</main></body></html>";
+    }
+
+    static string UserMenu(Login login)
+    {
+        var name = Esc(DisplayName(login));
+        var initial = "?";
+        foreach (var ch in DisplayName(login))
+        {
+            if (char.IsLetterOrDigit(ch)) { initial = Esc(char.ToUpperInvariant(ch).ToString()); break; }
+        }
+        return "<details class=\"acct-menu\"><summary aria-label=\"Account menu\">" +
+            "<span class=\"avatar\" aria-hidden=\"true\">" + initial + "</span>" +
+            "<span class=\"menu-name\" title=\"" + name + "\">" + name + "</span>" +
+            "<span class=\"caret\" aria-hidden=\"true\">▾</span></summary>" +
+            "<div class=\"menu\" role=\"menu\"><p class=\"menu-head\">Signed in</p>" +
+            "<a class=\"menu-row\" role=\"menuitem\" href=\"/login?prompt=login\">Sign in with another account</a>" +
+            "<form method=\"post\" action=\"/logout\"><button class=\"menu-row\" type=\"submit\" role=\"menuitem\">" +
+            "Sign out " + name + "</button></form></div></details>";
+    }
+
+    static string DisplayName(Login login)
+    {
+        var named = AttributeNamed(login, "username", "upn", "name", "preferred_username");
+        return named != "" ? named : login.NameId;
+    }
+
+    static string AttributeNamed(Login login, params string[] names)
+    {
+        var attributes = login.Attributes ?? new Dictionary<string, List<string>>();
+        var friendly = login.AttributeFriendlyNames ?? new Dictionary<string, string>();
+        foreach (var wanted in names)
+        {
+            foreach (var key in attributes.Keys.OrderBy(item => item, StringComparer.Ordinal))
+            {
+                var last = key;
+                foreach (var sep in new[] { '/', ':', '#' })
+                {
+                    var cut = last.LastIndexOf(sep);
+                    if (cut >= 0) last = last[(cut + 1)..];
+                }
+                friendly.TryGetValue(key, out var label);
+                if (!last.Equals(wanted, StringComparison.OrdinalIgnoreCase) &&
+                    !(label ?? "").Equals(wanted, StringComparison.OrdinalIgnoreCase)) continue;
+                foreach (var value in attributes[key])
+                    if (!string.IsNullOrEmpty(value)) return value;
+            }
+        }
+        return "";
+    }
+
+    static bool PromptLogin(string target)
+    {
+        var cut = target.IndexOf('?');
+        if (cut < 0) return false;
+        foreach (var part in target[(cut + 1)..].Split('&'))
+        {
+            var eq = part.IndexOf('=');
+            var name = eq < 0 ? part : part[..eq];
+            var value = eq < 0 ? "" : Uri.UnescapeDataString(part[(eq + 1)..].Replace("+", " ", StringComparison.Ordinal));
+            if (name == "prompt" && value == "login") return true;
+        }
+        return false;
     }
 }
 
@@ -292,8 +442,12 @@ public static class DemoHost
         listener.Prefixes.Add("http://+:" + port + "/");
         listener.Start();
         Console.WriteLine("wsfed-caep demo on port " + port);
+        using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => StopListening(listener));
+        using var intr = PosixSignalRegistration.Create(PosixSignal.SIGINT, _ => StopListening(listener));
         App? holder = null;
         Exception? failed = null;
+        try
+        {
         while (listener.IsListening)
         {
             HttpListenerContext ctx;
@@ -332,7 +486,19 @@ public static class DemoHost
             var (status, fields, payload) = holder.Handle(ctx.Request.HttpMethod, target, headers, raw.ToArray());
             Write(ctx, status, fields, payload);
         }
+        }
+        finally
+        {
+            try { listener.Close(); } catch (Exception) { }
+            holder?.Stop();
+        }
         return 0;
+    }
+
+    static void StopListening(HttpListener listener)
+    {
+        try { listener.Stop(); }
+        catch (Exception) { }
     }
 
     static void Write(HttpListenerContext ctx, int status, List<HeaderField> fields, byte[] payload)
@@ -422,23 +588,37 @@ public static class DemoHost
                 var app = new App(party, null);
                 var ssfBlock = raw.GetValueOrDefault("ssf") as Dictionary<string, object?>;
                 var transmitterOf = ssfBlock?.GetValueOrDefault("transmitter") as string ?? "";
+                var hasClient = party.Config.SsfClientCertificate != "" && party.Config.SsfClientKey != "";
+                var hasRpKey = party.Config.PrivateKey != null && party.Config.Certificate != null;
                 if (raw.GetValueOrDefault("signals") is false) app.SetReceiverState("not configured (signals are off)");
                 else if (transmitterOf == "") app.SetReceiverState("not configured (no ssf block in the configuration file)");
-                else if (party.Config.PrivateKey == null) app.SetReceiverState("not running: the relying party has no private key");
+                else if (!hasClient && !hasRpKey) app.SetReceiverState("not running: no TLS client identity (ssf.clientCertificate and ssf.clientKey, or the relying party's key pair)");
                 if (raw.GetValueOrDefault("signals") is not false)
                 {
-                    if (ssfBlock is Dictionary<string, object?> ssf && ssf.GetValueOrDefault("transmitter") is string transmitter && transmitter != "" && party.Config.PrivateKey != null)
+                    if (ssfBlock is Dictionary<string, object?> ssf && ssf.GetValueOrDefault("transmitter") is string transmitter && transmitter != "" && (hasClient || hasRpKey))
                     {
+                        if (ssf.ContainsKey("addSubjects") && ssf["addSubjects"] is not bool)
+                            throw new WsFedException("config", "ssf.addSubjects must be true or false");
+                        var addSubjects = ssf.GetValueOrDefault("addSubjects") is bool flag ? flag : true;
                         var interval = 5000;
                         if (ssf.GetValueOrDefault("pollIntervalMs") is long n && n > 0) interval = (int)n;
                         else if (ssf.GetValueOrDefault("pollIntervalMs") is double d && d > 0) interval = (int)d;
                         try
                         {
-                            var opts = new ReceiverOptions { PollIntervalMs = interval };
+                            var opts = new ReceiverOptions { PollIntervalMs = interval, AddSubjects = addSubjects, Pep = party.Pep };
                             if (!string.IsNullOrEmpty(party.Config.IdPCa)) opts.Ca = party.Config.IdPCa;
-                            if (party.Config.Certificate != null)
-                                opts.Cert = Pem("CERTIFICATE", party.Config.Certificate.RawData);
-                            opts.Key = Pem("PRIVATE KEY", party.Config.PrivateKey.ExportPkcs8PrivateKey());
+                            if (hasClient)
+                            {
+                                opts.Cert = party.Config.SsfClientCertificate;
+                                opts.Key = party.Config.SsfClientKey;
+                            }
+                            else
+                            {
+                                opts.Cert = Pem("CERTIFICATE", party.Config.Certificate!.RawData);
+                                opts.Key = party.Config.PrivateKeyPem != ""
+                                    ? party.Config.PrivateKeyPem
+                                    : Pem("PRIVATE KEY", party.Config.PrivateKey!.ExportPkcs8PrivateKey());
+                            }
                             var receiver = new SignalsReceiver(transmitter, (ids, _) =>
                             {
                                 foreach (var id in ids) app.Drop(id);

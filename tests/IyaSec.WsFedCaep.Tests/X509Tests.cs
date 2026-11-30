@@ -103,9 +103,9 @@ public class X509Tests
             var code = Cli.Main(new[] { "generate-keys", "--config", config, "--bits", "2048" }, new StringWriter());
             Assert.Equal(0, code);
             var cert = X509Certificate2.CreateFromPem(File.ReadAllText(Path.Combine(dir.FullName, "c.pem")));
-            const string want = "CN=wsfed-caep-nodejs relying party http://localhost:3000/";
+            const string want = "CN=wsfed-caep-csharp relying party http://localhost:3000/";
             var cn = cert.GetNameInfo(X509NameType.SimpleName, false);
-            Assert.Equal("wsfed-caep-nodejs relying party http://localhost:3000/", cn);
+            Assert.Equal("wsfed-caep-csharp relying party http://localhost:3000/", cn);
             Assert.Equal(want, cert.Subject);
         }
         finally { dir.Delete(true); }

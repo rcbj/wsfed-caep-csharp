@@ -2,19 +2,30 @@
 # SPDX-License-Identifier: MIT
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
+# IyaSec.IyaPep is not on nuget.org. Both stages that restore clone the pin
+# and pack it into /nupkg, which nuget.config names beside nuget.org.
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS test
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl \
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+RUN git clone https://github.com/rcbj/iya-pep-csharp.git /opt/iya-pep-csharp \
+ && git -C /opt/iya-pep-csharp checkout 79cee5a8908fdcc5e08d0fcedceb60b582f79692 \
+ && dotnet pack /opt/iya-pep-csharp/src/IyaSec.IyaPep/IyaSec.IyaPep.csproj -c Release -p:IsPackable=true -o /nupkg --nologo
 COPY . .
 RUN dotnet test --nologo
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+RUN git clone https://github.com/rcbj/iya-pep-csharp.git /opt/iya-pep-csharp \
+ && git -C /opt/iya-pep-csharp checkout 79cee5a8908fdcc5e08d0fcedceb60b582f79692 \
+ && dotnet pack /opt/iya-pep-csharp/src/IyaSec.IyaPep/IyaSec.IyaPep.csproj -c Release -p:IsPackable=true -o /nupkg --nologo
+COPY nuget.config nuget.config
 COPY src src
 COPY demo/IyaSec.WsFed.Demo demo/IyaSec.WsFed.Demo
 RUN dotnet publish demo/IyaSec.WsFed.Demo/IyaSec.WsFed.Demo.csproj -c Release -o /opt/demo --nologo \

@@ -189,14 +189,14 @@ Usage:
             if (commonName == "" && raw.TryGetValue("realm", out var realmEl) && realmEl.ValueKind == JsonValueKind.String)
             {
                 var realm = realmEl.GetString() ?? "";
-                if (realm != "") commonName = Clip("wsfed-caep-nodejs relying party " + realm, 64);
+                if (realm != "") commonName = Clip("wsfed-caep-csharp relying party " + realm, 64);
             }
         }
         if (key == "" || cert == "")
             throw new InvalidOperationException("generate-keys needs --config, or --key and --cert\n\n" + Usage);
         key = Path.GetFullPath(key);
         cert = Path.GetFullPath(cert);
-        if (commonName == "") commonName = "wsfed-caep-nodejs relying party";
+        if (commonName == "") commonName = "wsfed-caep-csharp relying party";
         return (key, cert, commonName);
     }
 

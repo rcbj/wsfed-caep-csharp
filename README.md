@@ -34,7 +34,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   wsfed-caep metadata --config demo/wsfed.json
 ```
 
-The generated certificate's common name defaults to `wsfed-caep-nodejs relying party` plus the realm, cut at 64 characters.
+The generated certificate's common name defaults to `wsfed-caep-csharp relying party` plus the realm, cut at 64 characters. The Shared Signals client certificate is issued by the realm: its common name is the application identifier (the URL the relying party is registered at), and the issue label names this relying party and that URL. See [docs/remote-pep.md](docs/remote-pep.md).
 
 **Plain http.** Federation metadata from a URL and every Shared Signals transmitter call (configuration, JWKS, stream, poll) use https. A plain `http://` URL is refused before any connection unless its host is loopback (`127.0.0.0/8`, `::1`, `localhost`), because metadata carries the signing keys and Shared Signals carry SETs and the bearer token. Redirects are not followed. A URL with userinfo is never loopback, and a URL holding whitespace or a control character is refused. The `WsFedException` keeps the fetch's code (`metadata`, `ssf`) and its message names the scheme and host only. There is no opt-out. The relying party's own realm and reply URL may stay http: they are never fetched.
 
@@ -46,7 +46,7 @@ docker build --target test .
 
 The suite runs in a container.
 
-`dotnet test` covers the stub IdP (a signed SAML assertion the library accepts), replay, metadata, the self-signed certificate, the SSF poll receiver, the setup script's signals behavior, the setup script writing the whole trust chain where `idpCa` points, the library taking that file as its trust store (and refusing a chain from another root, or a certificate that chains to it but names another host), the demo handler, and `GET /live-status`. No live iya-sts.
+`dotnet test` covers the stub IdP (a signed SAML assertion the library accepts), replay, metadata, the self-signed certificate, the SSF poll receiver, the setup script's signals behavior, the setup script writing the whole trust chain where `idpCa` points, the library taking that file as its trust store (and refusing a chain from another root, or a certificate that chains to it but names another host), the embedded PEP (subject mapping, a local decision, and the AuthZEN table; those tests do not skip), the demo handler, and `GET /live-status`. No live iya-sts.
 
 ## The iya-sts TLS trust chain (`idpCa`)
 

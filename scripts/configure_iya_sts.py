@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -41,10 +42,69 @@ LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 MULTIPLE_ACCOUNTS = {"key": "authn.multipleAccounts", "value": True}
 ROOT = Path(__file__).resolve().parent.parent
 
+# The embedded PEP (--pep). assertionKey is a path beside the configuration, resolved like privateKey.
+PEP_MODES = ("central", "local")
+SSF_CLIENT_KEY = "generated/ssf-client.key"
+SSF_CLIENT_CERT = "generated/ssf-client.crt"
+PEP_NAME = "pep-wsfed-csharp"
+PEP_KEY = "generated/pep-key.pem"
+PEP_KEY_IN_SECTION = "file:generated/pep-key.pem"
+PEP_GROUP = "remote-peps"
+PEP_EVENT = "urn:iya:sts:secevent:event-type:pep-policies-changed"
+ACR_ATTRIBUTE = "urn:example:acr"
+TEST_ATTRIBUTE = "attr1"
+TEST_ATTRIBUTE_VALUE = "abc123"
+TEST_ATTRIBUTE_ID = "urn:sts:xacml:attribute:" + TEST_ATTRIBUTE
+ATTRIBUTE_PROTECTED = "attribute-protected"
+# PolicyIds this script writes. While the demo enforces one of these, a run writes the current
+# version over it. A policy an administrator wrote under another PolicyId is left alone.
+OWN_POLICY_IDS = ("urn:example:wsfedcsharp-orders",)
+
+
+def ssf_client_label(files: dict) -> str:
+    """The issue-tls-client-certificate label. The realm sets the certificate CN to the
+    application identifier (the realm URL); the label cannot change that CN."""
+    named = files.get("reply_url") or files.get("realm") or ""
+    return f"wsfed-caep-csharp relying party {named}".strip()
+
+
+def orders_policy(namespace: str = "wsfedcsharp", read_effect: str = "permit") -> str:
+    """ALFA for the demo application's own policy. Read on an order is `read_effect` and, when
+    that is permit, also needs the sign-in's acr. Read on attribute-protected needs attr1=abc123.
+    Everything else is denied."""
+    condition = "            condition integerGreaterThan(stringBagSize(acr), 0)\n" if read_effect == "permit" else ""
+    return (
+        f"namespace {namespace} {{\n"
+        '    attribute act { category = actionCat id = "urn:oasis:names:tc:xacml:1.0:action:action-id" type = string }\n'
+        '    attribute rtype { category = resourceCat id = "urn:sts:xacml:authzen:resource-type" type = string }\n'
+        f'    attribute acr {{ category = subjectCat id = "{ACR_ATTRIBUTE}" type = string }}\n'
+        f'    attribute {TEST_ATTRIBUTE} {{ category = subjectCat id = "{TEST_ATTRIBUTE_ID}" type = string }}\n'
+        f"    policy {namespace}Orders {{\n"
+        f'        id = "urn:example:{namespace}-orders"\n'
+        "        apply firstApplicable\n"
+        "        rule readOrder {\n"
+        f"            {read_effect}\n"
+        '            target clause act == "read" and rtype == "order"\n'
+        f"{condition}"
+        "        }\n"
+        "        rule readAttributeProtected {\n"
+        "            permit\n"
+        '            target clause act == "read"\n'
+        f'            target clause rtype == "{ATTRIBUTE_PROTECTED}"\n'
+        f'            target clause {TEST_ATTRIBUTE} == "{TEST_ATTRIBUTE_VALUE}"\n'
+        "        }\n"
+        "        rule otherwise {\n"
+        "            deny\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+
 
 def usage() -> str:
     return """Usage: python scripts/configure_iya_sts.py [--config path] [--idp url] [--public-url url]
-                                        [--test-user name | --no-test-user] [--dry-run]
+                                        [--test-user name | --no-test-user]
+                                        [--pep [central|local]] [--pep-name name] [--dry-run]
 
   --config        The demo's WS-Federation configuration (default: demo/wsfed.json)
   --idp           iya-sts's base URL; the realm's, e.g. https://host/realm/acme, for a trust realm
@@ -57,7 +117,15 @@ def usage() -> str:
                   $WSFED_DEMO_USER_PASSWORD, or one is generated and written to
                   demo/generated/<name>.password (mode 0600); only that path is printed.
   --no-test-user  Do not create a test user.
-  --dry-run       Print what would be done, and send nothing.
+  --pep [MODE]    Also set up the demo's embedded PEP, local (the default: it caches the
+                  application's policies and decides in process) or central. A bare --pep is
+                  local. It creates the service account pep-wsfed-csharp, a P-256 key at
+                  generated/pep-key.pem (0600), the binding, the subject.acr catalogue row,
+                  and the application's own policy, then writes a pep section. attr1 is
+                  defined and set only with --pep. Run it again to switch mode; the account
+                  and the key are kept.
+  --pep-name      The PEP's service account (default: pep-wsfed-csharp).
+  --dry-run       Print what would be done, and send nothing. No key and no secret is printed.
 
 The management API secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET."""
 
@@ -119,6 +187,8 @@ def parse_args(argv: list[str], env: dict | None = None) -> dict:
         "public_url": (env.get("PUBLIC_URL") or "http://localhost:3000").rstrip("/"),
         "public_url_given": bool(env.get("PUBLIC_URL")),
         "test_user": "wsfed-demo-user",
+        "pep": None,
+        "pep_name": PEP_NAME,
         "dry_run": False,
         "help": False,
     }
@@ -146,6 +216,15 @@ def parse_args(argv: list[str], env: dict | None = None) -> dict:
             out["test_user"] = value().strip()
         elif arg == "--no-test-user":
             out["test_user"] = ""
+        elif arg == "--pep":
+            mode = "local"
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                mode = value()
+                if mode not in PEP_MODES:
+                    raise SystemExit(f"--pep is central or local, not {mode}\n{usage()}")
+            out["pep"] = mode
+        elif arg == "--pep-name":
+            out["pep_name"] = value().strip()
         elif arg == "--dry-run":
             out["dry_run"] = True
         else:
@@ -194,6 +273,14 @@ def files_of(config_path: str) -> dict:
         "rp_metadata": str((Path(key).parent / "rp-metadata.xml").resolve()),
         "ssf_transmitter": (raw.get("ssf") or {}).get("transmitter"),
     }
+    # Where the realm-issued Shared Signals client identity goes. An inline PEM or env: value
+    # is the operator's own and is left alone (None).
+    ssf = raw.get("ssf") if isinstance(raw.get("ssf"), dict) else {}
+    for name, member, default in (("ssf_client_key", "clientKey", SSF_CLIENT_KEY), ("ssf_client_cert", "clientCertificate", SSF_CLIENT_CERT)):
+        try:
+            files[name] = at(ssf.get(member) or default, "ssf." + member)
+        except ValueError:
+            files[name] = None
     if _signals_off(raw["signals"] if "signals" in raw else None):
         files["signals"] = False
     return files
@@ -212,20 +299,36 @@ def idp_metadata_url(base: str, realm: str) -> str:
     return f"{base}/wsfed/metadata/{urllib.parse.quote(realm, safe='')}"
 
 
-def ssf_calls(files: dict, base: str, certificate_pem: str) -> list[dict]:
+def ssf_grants(files: dict, base: str) -> list[dict]:
+    """The scope the application declares and the role that authorizes it."""
     return [
         {"method": "POST", "path": f"{base}/admin-api/applications/add", "why": "declare the Shared Signals write scope",
          "body": {"application": files["realm"], "attribute": "oauthAllowedScope", "value": "ssf.manage"}},
         {"method": "POST", "path": f"{base}/admin-api/roles/add-member", "why": "hold SSF_MANAGE, which authorizes it",
          "body": {"role": "SSF_MANAGE", "kind": "application", "member": files["realm"]}},
-        {"method": "POST", "path": f"{base}/admin-api/tls/trust/add", "why": "trust the RP certificate at the TLS handshake",
-         "body": {"certificates": certificate_pem}},
-        {"method": "POST", "path": f"{base}/admin-api/applications/add-certificate", "why": "store the RP certificate on the application",
-         "body": {"application": files["realm"], "certificate": certificate_pem}},
     ]
 
 
-def plan_for(files: dict, base: str, test_user: str) -> list[dict]:
+def ssf_calls(files: dict, base: str) -> list[dict]:
+    """Every Shared Signals call, as --dry-run lists them. The receiver's TLS client certificate
+    is issued by the realm. The label names this relying party; the certificate CN is the
+    application identifier, which the service sets and this body cannot."""
+    return ssf_grants(files, base) + [
+        {"method": "GET", "path": f"{base}/admin-api/applications?application={urllib.parse.quote(files['realm'], safe='')}",
+         "why": "is the certificate in ssf.clientCertificate one this application holds? then it is kept", "body": None},
+        {"method": "POST", "path": f"{base}/admin-api/applications/issue-tls-client-certificate",
+         "why": f"otherwise have the realm issue the receiver its TLS client certificate into {files['ssf_client_key']} (0600) and {files['ssf_client_cert']}",
+         "body": {"application": files["realm"], "password": "<one-time, generated>", "keyAlg": "ec-p256", "label": ssf_client_label(files)}},
+        {"method": "POST", "path": f"{base}/admin-api/tls/trust/remove",
+         "why": "then stop trusting the RP's self-signed certificate at the handshake (added by earlier versions)",
+         "body": {"fingerprint": "<SHA-256 of the RP certificate>"}},
+        {"method": "POST", "path": f"{base}/admin-api/applications/remove-certificate",
+         "why": "and take it off the application's entry (stored by earlier versions)",
+         "body": {"application": files["realm"], "sha256": "<SHA-256 of the RP certificate>"}},
+    ]
+
+
+def plan_for(files: dict, base: str, test_user: str, with_attribute: bool = False) -> list[dict]:
     calls = [
         {"method": "POST", "path": f"{base}/admin-api/applications/create", "why": f"register the relying party {files['realm']}",
          "body": {"identifier": files["realm"], "name": "wsfed-caep-csharp demo", "protocols": ["wsfed"],
@@ -236,9 +339,16 @@ def plan_for(files: dict, base: str, test_user: str) -> list[dict]:
         {"method": "GET", "path": idp_metadata_url(base, files["realm"]), "body": None, "why": f"fetch the IdP metadata into {files['idp_metadata']}"},
     ]
     if files.get("signals") is not False and files.get("ssf_transmitter"):
-        calls[3:3] = ssf_calls(files, base, "<the RP certificate>")
+        calls[3:3] = ssf_calls(files, base)
     if test_user:
         calls.append({"method": "POST", "path": f"{base}/admin-api/users/create", "why": f"create the test user {test_user}", "body": {"username": test_user}})
+        # attr1 is only part of a --pep run. A nightly without --pep still registers.
+        if with_attribute:
+            calls.append({"method": "POST", "path": f"{base}/admin-api/policies/define-person-attribute",
+                          "why": f"define the realm's custom attribute {TEST_ATTRIBUTE} (an admin:security token; unless it is defined)",
+                          "body": {"name": TEST_ATTRIBUTE, "label": "Attribute 1", "syntax": "string", "multiValued": False}})
+            calls.append({"method": "POST", "path": f"{base}/admin-api/users/set-attribute", "why": f"give {test_user} {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE}",
+                          "body": {"user": test_user, "attribute": TEST_ATTRIBUTE, "value": TEST_ATTRIBUTE_VALUE}})
     return calls
 
 
@@ -317,6 +427,282 @@ def _errors_of(body: dict) -> list[str]:
     return [str(item) for item in (body.get("errors") or [])]
 
 
+def pep_plan(files: dict, base: str, name: str, mode: str) -> list[str]:
+    """What --pep does, for --dry-run. No key and no request leaves here."""
+    app = files["realm"]
+    return [
+        f"GET  {base}/admin-api/users?user={name}  # create the service account unless it exists",
+        f"POST {base}/admin-api/users/create  # {name}: a service account, owned by admin-write, no credential",
+        f"POST {base}/admin-api/groups/add-member  # {name} in {PEP_GROUP}",
+        f"# make a P-256 key in {PEP_KEY} beside the configuration (0600) unless one is there",
+        f"POST {base}/admin-api/xacml/issue-pep-credential  # its certificate request, bound to {app} (a new key or account)",
+        f"POST {base}/admin-api/xacml/set-pep-application  # or, with both kept, the binding to {app} again",
+        f"POST {base}/admin-api/xacml/authzen/set-attribute  # subject.acr -> {ACR_ATTRIBUTE}",
+        f"POST {base}/admin-api/applications/fga-create-policy  # {app}'s own policy, unless it has one",
+        f"POST {base}/admin-api/xacml/import-alfa  # the demo policy into it (while {app} enforces none, or this script's own)",
+        f"POST {base}/admin-api/applications/fga-enable  # {app} enforces its own policy (the realm root is never touched)",
+        f"POST {base}/admin-api/applications/add  # {PEP_EVENT} in ssfAllowedEvents, only if {app} restricts them",
+        f"# write \"pep\": {{\"name\": \"{name}\", \"mode\": \"{mode}\", \"assertionKey\": \"{PEP_KEY_IN_SECTION}\"}} into the configuration",
+    ]
+
+
+def set_test_attribute(api, user: str) -> bool:
+    """Define attr1 and set the test user's value. A 403 that names a security administrator is
+    not fatal: the value is still tried, and the sign-in is not failed by this script."""
+    try:
+        defined = api("/policies/define-person-attribute", {
+            "name": TEST_ATTRIBUTE, "label": "Attribute 1", "syntax": "string", "multiValued": False,
+            "description": "The demo's attribute-protected resource is permitted when this is abc123.",
+        }, security=True)
+    except RuntimeError as err:
+        if "403" not in str(err) or "security administrator" not in str(err).lower():
+            raise
+        defined = {"status": 403, "body": {"errors": ["Only a Security Administrator may make this change"]}}
+    words = " ".join(_errors_of(defined["body"])).lower()
+    not_allowed = defined["status"] == 403 and "security administrator" in words
+    if not not_allowed and not (defined["status"] == 200 and defined["body"].get("ok") is not False):
+        if "already" not in words and "exists" not in words:
+            raise RuntimeError(f"defining the custom attribute {TEST_ATTRIBUTE}: refused ({defined['status']}): {json.dumps(defined['body'])[:400]}")
+    try:
+        answered = api("/users/set-attribute", {"user": user, "attribute": TEST_ATTRIBUTE, "value": TEST_ATTRIBUTE_VALUE})
+    except RuntimeError as err:
+        answered = {"status": 0, "body": {"errors": [str(err)]}}
+    if answered["status"] == 200 and answered["body"].get("ok") is not False:
+        print(f"{user} has {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE} (a custom attribute of the realm).")
+        return True
+    if not_allowed:
+        print(f"The custom attribute {TEST_ATTRIBUTE} is not defined, and this credential cannot define it:")
+        print("sts-api-client no longer holds SECURITY_ADMIN here (iya-sts seeds it there; an operator took it")
+        print("out). Put it back on Roles, or sign in to the console as a Security Administrator")
+        print("(the bootstrap administrator is), open Directory > Policies > Attribute policy > Custom")
+        print(f"attributes, and add {TEST_ATTRIBUTE} (label \"Attribute 1\", syntax string, one value). Then run")
+        print(f"this script again to give {user} {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE}.")
+    else:
+        print(f"{user} does not have {TEST_ATTRIBUTE} yet: {' '.join(_errors_of(answered['body']))[:300]}")
+    return False
+
+
+def make_pep_key(key_file: Path) -> None:
+    """A P-256 key made with openssl, created 0600. Neither it nor its contents are printed."""
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    old = os.umask(0o077)
+    try:
+        made = subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(key_file)],
+            check=False, capture_output=True, text=True,
+        )
+    finally:
+        os.umask(old)
+    if made.returncode != 0:
+        raise RuntimeError("openssl could not make the PEP's key (is openssl installed?)")
+    os.chmod(key_file, 0o600)
+
+
+def pep_csr(key_file: Path, name: str) -> str:
+    """The key's certificate request. CN is this relying party's PEP name, not localhost."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as work:
+        csr = Path(work) / "pep.csr"
+        asked = subprocess.run(
+            ["openssl", "req", "-new", "-key", str(key_file), "-subj", f"/CN={name}", "-out", str(csr)],
+            check=False, capture_output=True, text=True,
+        )
+        if asked.returncode != 0:
+            raise RuntimeError("openssl could not make the PEP's certificate request from its key")
+        return csr.read_text(encoding="utf-8")
+
+
+def _ok(answer: dict, what: str, allow: str = "") -> bool:
+    body = answer["body"]
+    if answer["status"] == 200 and body.get("ok") is not False:
+        return True
+    words = (" ".join(_errors_of(body)) + " " + str(body.get("why") or "")).lower()
+    if allow and allow in words:
+        return False
+    raise RuntimeError(f"{what}: refused ({answer['status']}): {json.dumps(body)[:400]}")
+
+
+def pem_sha256(pem: str) -> str:
+    import base64
+    import hashlib
+    body = pem.split("-----BEGIN CERTIFICATE-----", 1)[1].split("-----END CERTIFICATE-----", 1)[0]
+    return hashlib.sha256(base64.b64decode("".join(body.split()))).hexdigest()
+
+
+def _openssl_x509(cert_path: str, *fields: str) -> dict:
+    out = subprocess.run(
+        ["openssl", "x509", "-in", cert_path, "-noout", *fields, "-nameopt", "RFC2253"],
+        capture_output=True, text=True, check=False,
+    )
+    if out.returncode != 0:
+        return {}
+    return {key.strip().lower(): value.strip() for key, _, value in (line.partition("=") for line in out.stdout.splitlines()) if _}
+
+
+def held_serials(get, application: str) -> list[str] | None:
+    page = (get(f"/applications?application={urllib.parse.quote(application, safe='')}") or {}).get("page") or {}
+    mtls = page.get("mtls")
+    if not isinstance(mtls, dict) or not isinstance(mtls.get("certificates"), list):
+        return None
+    return [str(one.get("serialHex") or "").upper().lstrip("0") for one in mtls["certificates"]
+            if isinstance(one, dict) and str(one.get("state") or "").lower() not in ("revoked", "expired")]
+
+
+def write_ssf_client_section(config_path: str) -> None:
+    path = Path(config_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    section = raw.get("ssf") if isinstance(raw.get("ssf"), dict) else {}
+    section.setdefault("clientCertificate", "file:" + SSF_CLIENT_CERT)
+    section.setdefault("clientKey", "file:" + SSF_CLIENT_KEY)
+    raw["ssf"] = section
+    path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+
+def issue_ssf_client_certificate(api, get, files: dict, config_path: str) -> bool:
+    """Issue the receiver's TLS client certificate. The realm sets CN to the application
+    identifier (the URL it is registered at). The label names this relying party and that URL."""
+    import secrets
+    key_path, cert_path = files["ssf_client_key"], files["ssf_client_cert"]
+    if not key_path or not cert_path:
+        print("ssf.clientCertificate and ssf.clientKey are given inline or from the environment; they are yours and left as they are.")
+        return False
+    if os.path.exists(cert_path) and os.path.exists(key_path):
+        fields = _openssl_x509(cert_path, "-subject", "-issuer", "-serial")
+        held = held_serials(get, files["realm"])
+        serial = fields.get("serial", "").upper().lstrip("0")
+        issued_here = bool(fields) and fields.get("subject") != fields.get("issuer")
+        if issued_here and (serial in held if held is not None else True):
+            print(f"The Shared Signals client certificate in {cert_path} is one {files['realm']} holds (serial {fields.get('serial')}); kept.")
+            write_ssf_client_section(config_path)
+            return False
+    password = secrets.token_urlsafe(24)
+    answered = api("/applications/issue-tls-client-certificate", {
+        "application": files["realm"], "password": password, "keyAlg": "ec-p256", "label": ssf_client_label(files),
+    })
+    body = answered["body"]
+    if not body.get("ok"):
+        shown = {key: value for key, value in body.items() if key != "files"}
+        raise RuntimeError(f"issuing {files['realm']} a TLS client certificate for Shared Signals was refused: {json.dumps(shown)[:400]}")
+    encrypted = ((body.get("files") or {}).get("key") or {}).get("text") or ""
+    issued = body.get("certificate") or {}
+    leaf = issued.get("certificatePem") or ""
+    chain = issued.get("chainPem") or []
+    if not encrypted or not leaf:
+        raise RuntimeError("the issued certificate's answer carried no key or certificate")
+    Path(key_path).parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(descriptor)
+    env = dict(os.environ, WSFED_SSF_CLIENT_KEY_PASSWORD=password)
+    done = subprocess.run(
+        ["openssl", "pkey", "-passin", "env:WSFED_SSF_CLIENT_KEY_PASSWORD", "-out", key_path],
+        input=encrypted, capture_output=True, text=True, env=env, check=False,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"the issued key could not be opened: {done.stderr.strip()[:200]}")
+    os.chmod(key_path, 0o600)
+    pems = [leaf] + [pem for pem in (chain if isinstance(chain, list) else [chain]) if pem and pem.strip() != leaf.strip()]
+    Path(cert_path).write_text("".join(pem if pem.endswith("\n") else pem + "\n" for pem in pems), encoding="utf-8")
+    write_ssf_client_section(config_path)
+    print(f"Issued {files['realm']} a TLS client certificate from the realm's CA for Shared Signals (serial {issued.get('serialHex', '?')},")
+    print(f"  {issued.get('implicitName') or 'urn:sts:application:' + files['realm']}); wrote {key_path} (0600) and {cert_path},")
+    print("  and named them in ssf.clientKey and ssf.clientCertificate.")
+    return True
+
+
+def retire_pinned_certificate(api, files: dict) -> list[str]:
+    """Remove the RP self-signed certificate from the client trust anchor and the application
+    entry, once the realm-issued certificate is in place. A missing one is not an error."""
+    if not os.path.exists(files["cert"]):
+        return []
+    fingerprint = pem_sha256(Path(files["cert"]).read_text(encoding="utf-8"))
+    colon = ":".join(fingerprint[i:i + 2] for i in range(0, 64, 2)).upper()
+    removed = []
+    for path, body, what, absent in (
+        ("/tls/trust/remove", {"fingerprint": colon}, "the client-certificate trust anchor", ("holds no anchor", "STS-TLS-0016")),
+        ("/applications/remove-certificate", {"application": files["realm"], "sha256": fingerprint}, "the certificate stored on the application", ("stores no certificate", "STS-ADMIN-0900")),
+    ):
+        try:
+            reply = api(path, body)
+        except RuntimeError as err:
+            print(f"Could not remove {what} for the RP certificate (SHA-256 {colon}): {err}")
+            continue
+        words = " ".join(_errors_of(reply["body"])) + " " + str(reply["body"].get("code") or "")
+        if reply["body"].get("ok"):
+            removed.append(what)
+        elif not any(marker.lower() in words.lower() for marker in absent):
+            print(f"Removing {what} for the RP certificate (SHA-256 {colon}) was refused: {words.strip()[:300]}")
+    if removed:
+        print(f"Retired {' and '.join(removed)} for the RP's self-signed certificate (SHA-256 {colon}): the receiver uses the realm-issued one.")
+    return removed
+
+
+def write_pep_section(config_path: str, name: str, mode: str) -> None:
+    path = Path(config_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    section = raw.get("pep") if isinstance(raw.get("pep"), dict) else {}
+    section.update({"name": name, "mode": mode, "assertionKey": PEP_KEY_IN_SECTION})
+    raw["pep"] = section
+    path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+
+def setup_pep(api, get, files: dict, config_path: str, name: str, mode: str) -> None:
+    """Bind pep-wsfed-csharp to this realm, enforce the demo policy, and write the pep section."""
+    app = files["realm"]
+    made_account = get(f"/users?user={urllib.parse.quote(name)}").get("known") is not True
+    if made_account:
+        _ok(api("/users/create", {"username": name, "invent": False, "credential": "none", "serviceAccount": True,
+                                  "owners": ["admin-write"], "attributes": {"cn": name, "displayName": name}}),
+            f"creating the service account {name}")
+        print(f"Created the PEP's service account {name}.")
+    else:
+        print(f"The PEP's service account {name} already exists.")
+    _ok(api("/groups/add-member", {"group": PEP_GROUP, "member": name}), f"adding {name} to {PEP_GROUP}", allow="already")
+    key_file = Path(config_path).resolve().parent / PEP_KEY
+    made_key = not key_file.exists()
+    if made_key:
+        make_pep_key(key_file)
+        print(f"Generated the PEP's P-256 key in {key_file} (readable by you only).")
+    if made_key or made_account:
+        _ok(api("/xacml/issue-pep-credential", {"name": name, "csr": pep_csr(key_file, name), "application": app}),
+            "certifying the PEP's key")
+        print(f"Certified the PEP's key and bound {name} to {app}.")
+    else:
+        _ok(api("/xacml/set-pep-application", {"name": name, "application": app}), f"binding {name} to {app}")
+        print(f"Kept the PEP's key; {name} is bound to {app}.")
+    _ok(api("/xacml/authzen/set-attribute", {"object": "subject", "property": "acr", "attributeId": ACR_ATTRIBUTE}),
+        "the catalogue row subject.acr")
+    page_path = f"/applications?application={urllib.parse.quote(app, safe='')}"
+    page = get(page_path).get("page") or {}
+    fga = page.get("fga") or {}
+    current_id = (fga.get("policy") or {}).get("policyId") or ""
+    if fga.get("enforced") is True and current_id not in OWN_POLICY_IDS:
+        print(f"{app} already enforces a policy of its own ({current_id or 'unnamed'}); it is left as it is.")
+    elif fga.get("enforced") is True:
+        policy = (fga.get("policy") or {}).get("name") or fga.get("reference")
+        _ok(api("/xacml/import-alfa", {"name": policy, "alfa": orders_policy()}), f"writing {policy}")
+        print(f"{app} enforces this script's policy {policy}; it now holds the current version.")
+    else:
+        _ok(api("/applications/fga-create-policy", {"application": app}), f"{app}'s own policy", allow="already")
+        page = get(page_path).get("page") or {}
+        fga = page.get("fga") or {}
+        policy = (fga.get("policy") or {}).get("name") or fga.get("reference")
+        if not policy:
+            raise RuntimeError(f"{app}'s page names no policy of its own: {json.dumps(fga)[:300]}")
+        _ok(api("/xacml/import-alfa", {"name": policy, "alfa": orders_policy()}), f"writing {policy}")
+        _ok(api("/applications/fga-enable", {"application": app}), f"enforcing {app}'s own policy")
+        print(f"{app} now enforces its own policy {policy}: read on an order needs an acr; read on {ATTRIBUTE_PROTECTED} needs {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE}; anything else is denied.")
+    allowed = (page.get("attributes") or {}).get("ssfAllowedEvents") or []
+    if isinstance(allowed, str):
+        allowed = [allowed]
+    if allowed and PEP_EVENT not in allowed:
+        _ok(api("/applications/add", {"application": app, "attribute": "ssfAllowedEvents", "value": PEP_EVENT}),
+            "letting pep-policies-changed through ssfAllowedEvents", allow="already")
+        print(f"Added {PEP_EVENT} to {app}'s ssfAllowedEvents.")
+    write_pep_section(config_path, name, mode)
+    print(f"Wrote a {mode} pep section into {config_path}.")
+
+
 GENERATE_IN_IMAGE = (
     '  docker build -t wsfed-caep-csharp-demo .\n'
     '  docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/demo/generated:/app/demo/generated" '
@@ -370,10 +756,13 @@ def main(argv: list[str] | None = None) -> None:
         if files["idp_ca"]:
             print(f"# would save {origin}'s listener CA trust chain to {files['idp_ca']}")
         print(f"# would write {files['rp_metadata']}")
-        for call in plan_for(files, base, args["test_user"]):
+        for call in plan_for(files, base, args["test_user"], bool(args["pep"])):
             print(f"{call['method']} {call['path']}  # {call['why']}")
             if call.get("body") is not None:
                 print(json.dumps(call["body"], indent=2))
+        if args["pep"]:
+            for line in pep_plan(files, base, args["pep_name"], args["pep"]):
+                print(line)
         return
     if not Path(files["key"]).exists() and not Path(files["cert"]).exists():
         print("No key pair yet; generating one.")
@@ -389,9 +778,18 @@ def main(argv: list[str] | None = None) -> None:
     if not secret:
         raise SystemExit("neither ADMIN_API_CLIENT_SECRET nor STS_ADMIN_API_CLIENT_SECRET is set, so no /admin-api token can be minted.")
     token = _mint(origin, base, ca, secret)
+    security_token: list[str] = []
 
-    def api(path: str, body: dict) -> dict:
-        return _json(f"{base}/admin-api{path}", ca, "POST", {"accept": "application/json", "content-type": "application/json", "authorization": f"Bearer {token}"}, json.dumps(body))
+    def api(path: str, body: dict, security: bool = False) -> dict:
+        bearer = token
+        if security:
+            if not security_token:
+                security_token.append(_mint(origin, base, ca, secret, "admin:read admin:security"))
+            bearer = security_token[0]
+        return _json(f"{base}/admin-api{path}", ca, "POST", {"accept": "application/json", "content-type": "application/json", "authorization": f"Bearer {bearer}"}, json.dumps(body))
+
+    def get(path: str) -> dict:
+        return _json(f"{base}/admin-api{path}", ca, headers={"accept": "application/json", "authorization": f"Bearer {token}"})["body"]
 
     create, add_reply = plan_for(files, base, args["test_user"])[:2]
     created = api("/applications/create", create["body"])
@@ -409,8 +807,7 @@ def main(argv: list[str] | None = None) -> None:
         raise RuntimeError(f"setting authn.multipleAccounts was refused: {json.dumps(multiple['body'])[:300]}")
     print("authn.multipleAccounts is on: one browser may hold several signed-in people.")
     if files.get("signals") is not False and files.get("ssf_transmitter"):
-        certificate = Path(files["cert"]).read_text(encoding="utf-8")
-        for call in ssf_calls(files, base, certificate):
+        for call in ssf_grants(files, base):
             path = call["path"][len(f"{base}/admin-api"):]
             reply = api(path, call["body"])
             errors = " ".join(_errors_of(reply["body"]))
@@ -418,7 +815,9 @@ def main(argv: list[str] | None = None) -> None:
                 raise RuntimeError(f"{call['why']}: refused: {json.dumps(reply['body'])[:400]}")
             if not reply["body"].get("ok"):
                 print(f"  {call['why']}: already so ({errors[:160]})")
-        print(f"Shared Signals: {files['realm']} holds SSF_MANAGE and authenticates to /ssf/* with its own certificate (mutual TLS).")
+        issue_ssf_client_certificate(api, get, files, args["config"])
+        retire_pinned_certificate(api, files)
+        print(f"Shared Signals: {files['realm']} holds SSF_MANAGE and authenticates to /ssf/* with the TLS client certificate its realm issued it (mutual TLS).")
     url = idp_metadata_url(base, files["realm"])
     fetched = _request(url, headers={"accept": "application/samlmetadata+xml"}, ca=ca)
     if fetched["status"] != 200:
@@ -428,13 +827,19 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Saved the IdP metadata to {files['idp_metadata']}")
     if args["test_user"]:
         _ensure_user(base, ca, token, args["test_user"], api, Path(args["config"]).resolve().parent / "generated")
+        if args["pep"]:
+            set_test_attribute(api, args["test_user"])
+    if args["pep"]:
+        setup_pep(api, get, files, args["config"], args["pep_name"], args["pep"])
+        print(f"pep:  {args['pep_name']}, {args['pep']} (GET /orders/<id> needs a sign-in with an acr; any other method is denied;")
+        print(f"      GET /{ATTRIBUTE_PROTECTED} needs {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE} in the directory)")
     print("Done. Build the demo image (it carries the idpCa chain) and start it: docker compose up --build")
 
 
-def _mint(origin: str, base: str, ca: str | None, secret: str) -> str:
+def _mint(origin: str, base: str, ca: str | None, secret: str, scope: str = "admin:read admin:write") -> str:
     import base64
 
-    form = urllib.parse.urlencode({"grant_type": "client_credentials", "scope": "admin:read admin:write", "resource": f"{base}/admin-api"})
+    form = urllib.parse.urlencode({"grant_type": "client_credentials", "scope": scope, "resource": f"{base}/admin-api"})
     basic = base64.b64encode(f"sts-api-client:{secret}".encode()).decode()
     reply = _json(f"{base}/oauth2/token", ca, "POST", {"content-type": "application/x-www-form-urlencoded", "authorization": f"Basic {basic}"}, form)
     if reply["status"] != 200 or not isinstance(reply["body"].get("access_token"), str):
