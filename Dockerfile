@@ -8,7 +8,7 @@
 # (-p:IyaPep=true, Directory.Build.props): the test stage runs the suite with
 # it, where the PEP tests run and none skips, and then without it, where a pep
 # section must be refused. The demo is built with it.
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS test
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS test
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl git ca-certificates \
@@ -21,7 +21,7 @@ RUN dotnet test --nologo -p:IyaPep=true \
  && find . -type d \( -name bin -o -name obj \) -prune -exec rm -rf {} + \
  && dotnet test --nologo
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
