@@ -18,9 +18,16 @@ public sealed class Resolved
     public bool SignalsSet { get; set; }
     public bool Signals { get; set; }
     public RSA? PrivateKey { get; set; }
+    /// <summary>The private key PEM, kept so a PEP key can be compared with <c>SigningKey.PemThumbprint</c>.</summary>
+    public string PrivateKeyPem { get; set; } = "";
     public X509Certificate2? Certificate { get; set; }
     public string IdPCa { get; set; } = "";
     public string IdPEntityId { get; set; } = "";
+    /// <summary>The pep section after assertionKey is resolved to a path. Null when the section is absent.</summary>
+    public Dictionary<string, object?>? Pep { get; set; }
+    /// <summary>The realm-issued Shared Signals TLS client certificate, when both ssf members are set.</summary>
+    public string SsfClientCertificate { get; set; } = "";
+    public string SsfClientKey { get; set; } = "";
 }
 
 public static class WsfedConfig
@@ -83,6 +90,7 @@ public static class WsfedConfig
             if (a.Modulus == null || b.Modulus == null || a.Exponent == null || b.Exponent == null || !a.Modulus.AsSpan().SequenceEqual(b.Modulus) || !a.Exponent.AsSpan().SequenceEqual(b.Exponent))
                 throw new WsFedException("config", "the certificate is not for the private key");
             resolved.PrivateKey = privateKey;
+            resolved.PrivateKeyPem = keyPem;
             resolved.Certificate = certificate;
         }
         else if (resolved.WantAssertionsEncrypted)
@@ -93,7 +101,90 @@ public static class WsfedConfig
             resolved.IdPCa = Material(caText, baseDir, "idpCa");
         if (config.TryGetValue("idpEntityId", out var id) && id is string idText && idText != "")
             resolved.IdPEntityId = idText;
+        if (config.TryGetValue("ssf", out var ssfRaw) && ssfRaw is Dictionary<string, object?> ssf)
+        {
+            var clientCert = SsfText(ssf, "clientCertificate");
+            var clientKey = SsfText(ssf, "clientKey");
+            if (clientCert != null || clientKey != null)
+            {
+                if (clientCert == null || clientKey == null)
+                    throw new WsFedException("config", "ssf.clientCertificate and ssf.clientKey go together: give both or neither");
+                var certPem = Material(clientCert, baseDir, "ssf.clientCertificate");
+                var keyPem = Material(clientKey, baseDir, "ssf.clientKey");
+                var problem = ClientIdentityProblem(certPem, keyPem);
+                if (problem != null)
+                    throw new WsFedException("config", "ssf.clientCertificate and ssf.clientKey are not a TLS client identity: " + problem);
+                resolved.SsfClientCertificate = certPem;
+                resolved.SsfClientKey = keyPem;
+            }
+        }
+        if (config.TryGetValue("pep", out var pepRaw) && pepRaw != null)
+        {
+            if (pepRaw is not Dictionary<string, object?> pepSection)
+                throw new WsFedException("config", "pep must be an object");
+            var section = new Dictionary<string, object?>(pepSection, StringComparer.Ordinal);
+            if (section.TryGetValue("assertionKey", out var assertionKey) && assertionKey is string keyPath)
+                section["assertionKey"] = AssertionKeyPath(keyPath, baseDir);
+            resolved.Pep = section;
+        }
         return resolved;
+    }
+
+    /// <summary>
+    /// <c>file:</c> dropped. A relative path is taken from the configuration's directory.
+    /// The PEP reads the file. A PEM and an absolute path are left as they are.
+    /// </summary>
+    public static string AssertionKeyPath(string key, string baseDir)
+    {
+        var path = key.StartsWith("file:", StringComparison.Ordinal) ? key[5..] : key;
+        if (path == "" || path.Contains("-----BEGIN ", StringComparison.Ordinal) || Path.IsPathRooted(path))
+            return path;
+        return Path.Combine(baseDir, path);
+    }
+
+    static string? SsfText(Dictionary<string, object?> ssf, string name)
+    {
+        if (!ssf.TryGetValue(name, out var value) || value == null) return null;
+        if (value is not string text || string.IsNullOrWhiteSpace(text))
+            throw new WsFedException("config", "ssf." + name + " must be a PEM or a file path");
+        return text.Trim();
+    }
+
+    static string? ClientIdentityProblem(string cert, string key)
+    {
+        try
+        {
+            if (!cert.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal))
+                return "the certificate holds no CERTIFICATE block";
+            var certificate = X509Certificate2.CreateFromPem(cert);
+            var probe = "wsfed-tls-client"u8.ToArray();
+            try
+            {
+                using var rsa = RSA.Create();
+                rsa.ImportFromPem(key);
+                var signature = rsa.SignData(probe, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                using var pub = certificate.GetRSAPublicKey();
+                if (pub == null || !pub.VerifyData(probe, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
+                    return "the private key does not match the certificate";
+                return null;
+            }
+            catch (WsFedException) { throw; }
+            catch (CryptographicException)
+            {
+                using var ec = ECDsa.Create();
+                ec.ImportFromPem(key);
+                var signature = ec.SignData(probe, HashAlgorithmName.SHA256);
+                using var pub = certificate.GetECDsaPublicKey();
+                if (pub == null || !pub.VerifyData(probe, signature, HashAlgorithmName.SHA256))
+                    return "the private key does not match the certificate";
+                return null;
+            }
+        }
+        catch (Exception ex)
+        {
+            var message = (ex.Message ?? "").Trim();
+            return message == "" ? "the client key cannot be read" : message;
+        }
     }
 
     public static Resolved ReadFile(string path, IDictionary<string, object?>? overrides)

@@ -3,6 +3,7 @@
 
 using System.Security.Cryptography;
 using System.Text;
+using IyaSec.IyaPep;
 
 namespace IyaSec.WsFed;
 
@@ -40,6 +41,8 @@ public sealed class RelyingParty
 
     public Resolved Config { get; }
     public IdPMetadata? Idp { get; private set; }
+    /// <summary>The embedded PEP, when the configuration has a pep section.</summary>
+    public Pep? Pep { get; private set; }
     readonly MemoryReplayCache _replay = new();
 
     RelyingParty(Resolved config) { Config = config; }
@@ -48,6 +51,7 @@ public sealed class RelyingParty
     {
         var party = new RelyingParty(WsfedConfig.Resolve(config, baseDir));
         party.RefreshMetadata();
+        party.StartPep();
         return party;
     }
 
@@ -55,7 +59,58 @@ public sealed class RelyingParty
     {
         var party = new RelyingParty(WsfedConfig.ReadFile(path, overrides));
         party.RefreshMetadata();
+        party.StartPep();
         return party;
+    }
+
+    void StartPep()
+    {
+        var issuer = Idp == null || string.IsNullOrEmpty(Idp.EntityId) ? "" : Idp.EntityId;
+        Pep = EmbeddedPep.Build(Config, issuer);
+        if (Pep == null) return;
+        try { Pep.Start(); }
+        catch (WsFedException) { throw; }
+        catch (Exception ex) { throw new WsFedException("config", EmbeddedPep.Detail(ex), ex); }
+    }
+
+    /// <summary>
+    /// One access for a validated sign-in. With no pep section the answer is
+    /// Unavailable: nothing here permits by default. Never throws once the
+    /// PEP package is installed.
+    /// </summary>
+    public Decision Decide(Login login, Access access)
+    {
+        try
+        {
+            if (Pep == null) return Decision.Unavailable("no pep section is configured");
+            return Pep.Decide(EmbeddedPep.SubjectOf(login), access);
+        }
+        catch (Exception ex)
+        {
+            return Decision.Unavailable(EmbeddedPep.Detail(ex));
+        }
+    }
+
+    /// <summary>
+    /// Decide for the sign-in kept under <paramref name="localId"/> and tracked
+    /// with <paramref name="receiver"/>. A session the receiver no longer tracks,
+    /// or one whose SessionNotOnOrAfter is now or past, is denied without asking.
+    /// A null SessionNotOnOrAfter is not denied for that reason.
+    /// </summary>
+    public Decision DecideSession(SignalsReceiver? receiver, string localId, Login login, Access access)
+    {
+        try
+        {
+            if (EmbeddedPep.SessionEnded(login))
+                return Decision.Deny("the identity provider's session has ended");
+            if (receiver == null || !receiver.IsTracked(localId))
+                return Decision.Deny("no signed-in session");
+            return Decide(login, access);
+        }
+        catch (Exception ex)
+        {
+            return Decision.Unavailable(EmbeddedPep.Detail(ex));
+        }
     }
 
     public IdPMetadata RefreshMetadata()

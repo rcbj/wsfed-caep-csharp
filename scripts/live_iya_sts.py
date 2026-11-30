@@ -34,6 +34,19 @@ Do not bind port 3000, 8081, or 18481 to 18495. The defaults are 18525
 Secrets reach docker as `-e NAME` with the value in the child's environment, so
 no printed command line carries one.
 
+--pep (or LIVE_PEP=1) adds the demo's embedded PEP and needs an iya-sts with
+embedded-PEP support. The install script runs on the host with --pep central
+and writes the pep section. A copy, demo/wsfed.pep-local.json, says local and
+is baked in before the image is built again. The demo runs central first.
+GET /orders/42 must be 200 and POST /orders/42 403, and GET /attribute-protected
+200. A second user, wsfed-demo-user-denied, has attr1=not-abc123 and must be
+403 on that page and 200 on GET /orders/42. After the two Shared Signals events
+the demo runs again with WSFED_CONFIG=/app/demo/wsfed.pep-local.json, the same
+checks, then the application's own policy is rewritten to deny read. Within
+PEP_FLIP_TIMEOUT seconds (30) the GET must be 403 because pep-policies-changed
+was received. Central and local must agree. The key files stay mounted; the
+image holds only the trust chain.
+
 IYA_STS_URL, when set, uses an iya-sts that is already running and does not
 stop it. This script never removes iya-sts-live-main, iya-sts-live-probe, or a
 container whose name starts with sts. Otherwise it starts IYA_STS_IMAGE, or
@@ -607,7 +620,7 @@ def generate_keys(image, generated):
     )
 
 
-def configure_demo(config, sts_origin, demo_origin, username, password, secret):
+def configure_demo(config, sts_origin, demo_origin, username, password, secret, pep=None):
     """Register the relying party with the host's python3. It imports nothing outside the standard library."""
     env = os.environ.copy()
     env["ADMIN_API_CLIENT_SECRET"] = secret
@@ -615,14 +628,17 @@ def configure_demo(config, sts_origin, demo_origin, username, password, secret):
     env[PROFILE["password_env"]] = password
     env["PUBLIC_URL"] = demo_origin
     env.pop("PORT", None)
+    command = [
+        *PROFILE["configure"],
+        "--config", str(config),
+        "--idp", sts_origin,
+        "--public-url", demo_origin,
+        "--test-user", username,
+    ]
+    if pep:
+        command += ["--pep", pep]
     completed = run(
-        [
-            *PROFILE["configure"],
-            "--config", str(config),
-            "--idp", sts_origin,
-            "--public-url", demo_origin,
-            "--test-user", username,
-        ],
+        command,
         cwd=str(ROOT),
         env=env,
         capture_output=True,
@@ -631,9 +647,208 @@ def configure_demo(config, sts_origin, demo_origin, username, password, secret):
         print(completed.stdout, flush=True)
     if completed.stderr:
         print(completed.stderr, file=sys.stderr, flush=True)
+    if completed.returncode != 0:
+        raise RuntimeError(f"the install script exited {completed.returncode}")
+
+
+# The embedded PEP. Names and the policy are the install script's.
+from configure_iya_sts import PEP_EVENT, PEP_KEY, TEST_ATTRIBUTE, TEST_ATTRIBUTE_VALUE, orders_policy  # noqa: E402
+
+PEP_LOCAL_CONFIG = "demo/wsfed.pep-local.json"
+DENIED_USER = PROFILE["test_user"] + "-denied"
+DENIED_VALUE = "not-" + TEST_ATTRIBUTE_VALUE
+PEP_FLIP_TIMEOUT = 30
+
+
+def create_denied_user(client, sts_origin, secret, password):
+    """The denied test user, with attr1=not-abc123. The password is never printed."""
+    token = mint_admin(client, sts_origin, secret)
+    status, made = admin_json(client, sts_origin, token, "POST", "/admin-api/users/create", {
+        "username": DENIED_USER, "invent": False, "credential": "password", "password": password, "passwordConfirm": password,
+        "attributes": {"cn": "WS-Fed Demo denied", "givenName": "WS-Fed", "sn": "Denied", "displayName": "WS-Fed Demo denied",
+                       "mail": DENIED_USER + "@wsfed-demo.test"},
+    })
+    made.pop("password", None)
+    if status != 200 or made.get("ok") is False:
+        raise RuntimeError(f"creating {DENIED_USER} answered {status}: {json.dumps(made)[:400]}")
+    print(f"created the denied test user {DENIED_USER}", flush=True)
+    status, parsed = admin_json(client, sts_origin, token, "POST", "/admin-api/users/set-attribute",
+                                {"user": DENIED_USER, "attribute": TEST_ATTRIBUTE, "value": DENIED_VALUE})
+    if status != 200 or parsed.get("ok") is False:
+        raise RuntimeError(f"{DENIED_USER} attr1: POST answered {status}: {json.dumps(parsed)[:400]}")
+
+
+def local_copy(config: Path, dest: Path) -> str:
+    """The install script wrote a central pep section; a copy says local."""
+    raw = json.loads(config.read_text(encoding="utf-8"))
+    if not isinstance(raw.get("pep"), dict) or raw["pep"].get("mode") != "central":
+        raise RuntimeError(f"the install script did not write a central pep section: {json.dumps(raw.get('pep'))}")
+    raw["pep"] = dict(raw["pep"], mode="local")
+    dest.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    return raw["realm"]
+
+
+def page(driver, method, path):
+    url = driver.demo_origin + path
+    status, _headers, payload = driver.client.request(
+        method, url, body=b"" if method == "POST" else None, headers={"accept": "text/html"}
+    )
+    text = payload.decode("utf-8", "replace") if isinstance(payload, (bytes, bytearray)) else str(payload)
+    print(f"{method} {status} demo {path}", flush=True)
+    return status, text
+
+
+def attribute_checks(driver, allowed):
+    """Both protected pages. The denied user is 403 on the attribute and 200 on the order."""
+    status, body = page(driver, "GET", "/attribute-protected")
+    if allowed:
+        ok = status == 200 and "<h1>Allowed</h1>" in body
+        checks = {"attributeProtectedIs200": ok}
+    else:
+        ok = status == 403 and "<h1>Not allowed</h1>" in body and "The PEP denied it" in body and "could not decide" not in body
+        read_status, read_body = page(driver, "GET", "/orders/42")
+        checks = {"user": DENIED_USER, "attributeProtectedIs403": ok, "readIs200": read_status == 200 and "<h1>Order 42</h1>" in read_body}
+        if read_status != 200:
+            raise RuntimeError(f"the denied user: GET /orders/42 answered {read_status}: {read_body[:400]}")
+    if not ok:
+        who = "the allowed user" if allowed else "the denied user"
+        raise RuntimeError(f"{who}: GET /attribute-protected answered {status}: {body[:600]}")
+    return checks
+
+
+def pep_checks(driver, mode):
+    """GET /orders/42 is read (200), POST is write (403), and /attribute-protected is 200."""
+    deadline = time.time() + 60
+    state = {}
+    while time.time() < deadline:
+        state = driver.status().get("pep") or {}
+        if state.get("registered") and (mode == "central" or state.get("holdsPolicy")):
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError(f"the {mode} PEP did not get ready: {json.dumps(state)[:600]}")
+    read_status, read_body = page(driver, "GET", "/orders/42")
+    write_status, write_body = page(driver, "POST", "/orders/42")
+    checks = {
+        "mode": state.get("mode"),
+        "registered": bool(state.get("registered")),
+        "readIs200": read_status == 200 and "<h1>Order 42</h1>" in read_body,
+        "writeIs403": write_status == 403 and "<h1>Not allowed</h1>" in write_body,
+    }
+    if mode == "local":
+        checks["policyCount"] = state.get("policyCount")
+    if state.get("mode") != mode or not checks["readIs200"] or not checks["writeIs403"]:
+        why = read_body if not checks["readIs200"] else write_body
+        raise RuntimeError(f"{mode}: GET /orders/42 answered {read_status}, POST {write_status}: {why[:400]}; pep {json.dumps(state)[:600]}")
+    checks.update(attribute_checks(driver, allowed=True))
+    return checks
+
+
+def denied_checks(sts_origin, demo_origin, ca_file, password):
+    denied = Driver(Client(ca_file), sts_origin, demo_origin, DENIED_USER, password)
+    denied.sign_in()
+    wait_for(denied, lambda row: row.get("signedIn") is True, "the denied user signed in")
+    return attribute_checks(denied, allowed=False)
+
+
+def flip_policy(client, sts_origin, token, application):
+    status, page_body = admin_json(
+        client, sts_origin, token, "GET",
+        "/admin-api/applications?application=" + urllib.parse.quote(application, safe=""),
+    )
+    fga = ((page_body.get("page") or {}).get("fga") or {}) if status == 200 else {}
+    name = (fga.get("policy") or {}).get("name") or fga.get("reference")
+    if not name or fga.get("enforced") is not True:
+        raise RuntimeError(f"the application does not enforce a policy of its own: {json.dumps(fga)[:400]}")
+    status, parsed = admin_json(client, sts_origin, token, "POST", "/admin-api/xacml/import-alfa",
+                                {"name": name, "alfa": orders_policy("wsfedcsharplocked", "deny")})
+    if status != 200 or parsed.get("ok") is False:
+        raise RuntimeError(f"flipping the policy answered {status}: {json.dumps(parsed)[:400]}")
+
+
+def flip_check(driver, client, sts_origin, token, application):
+    """A policy change must arrive on the signal stream, inside PEP_FLIP_TIMEOUT."""
+    before = driver.status().get("pep") or {}
+    events_before = sum(1 for item in driver.status().get("events") or [] if item.get("type") == PEP_EVENT)
+    flipped_at = time.time()
+    flip_policy(client, sts_origin, token, application)
+    limit = float(os.environ.get("PEP_FLIP_TIMEOUT") or PEP_FLIP_TIMEOUT)
+    status = None
+    while time.time() - flipped_at < limit:
+        status, _body = page(driver, "GET", "/orders/42")
+        if status == 403:
+            break
+        time.sleep(1)
+    after = driver.status()
+    state = after.get("pep") or {}
+    events = sum(1 for item in after.get("events") or [] if item.get("type") == PEP_EVENT)
+    result = {
+        "readIs403AfterFlip": status == 403,
+        "seconds": round(time.time() - flipped_at, 1),
+        "eventReceived": events > events_before,
+        "syncTokenMoved": bool(state.get("syncToken")) and state.get("syncToken") != before.get("syncToken"),
+    }
+    result["via"] = "event" if result["eventReceived"] and result["readIs403AfterFlip"] and result["seconds"] < 300 else "poll"
+    if status != 403 or result["via"] != "event":
+        raise RuntimeError(f"local: after the flip {json.dumps(result)}; pep {json.dumps(state)[:600]}")
+    return result
+
+
+def mounts_for(generated: Path, demo_dir: Path, pep: bool) -> list:
+    names = ["rp.key", "rp.crt", "idp-metadata.xml"]
+    if (generated / "ssf-client.key").exists():
+        names += ["ssf-client.key", "ssf-client.crt"]
+    mounts = []
+    for name in names:
+        mounts += ["-v", f"{generated / name}:/app/demo/generated/{name}:ro"]
+    key = demo_dir / PEP_KEY
+    if pep and key.exists():
+        mounts += ["-v", f"{key}:/app/demo/{PEP_KEY}:ro"]
+    return mounts
+
+
+def start_demo(image, demo_name, demo_port, demo_origin, mounts, env=None):
+    """A fresh demo container. ``mounts`` is the flat docker -v list."""
+    docker_rm(demo_name)
+    args = [
+        "run", "-d", "--name", demo_name, "--network", "host",
+        "--user", f"{os.getuid()}:{os.getgid()}",
+        "-e", "HOME=/tmp",
+        *mounts,
+        "-e", f"PORT={demo_port}",
+        "-e", f"PUBLIC_URL={demo_origin}",
+    ]
+    for key, value in (env or {}).items():
+        args += ["-e", f"{key}={value}"]
+    args += [image, "/opt/demo/wsfed-demo", "--public-url", demo_origin]
+    docker(*args)
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", demo_port, timeout=3)
+            conn.request("GET", "/healthz")
+            response = conn.getresponse()
+            body = response.read()
+            conn.close()
+            if response.status == 200 and body == b"ok":
+                return
+        except OSError:
+            pass
+        time.sleep(1)
+    logs = subprocess.run(["docker", "logs", demo_name], check=False, text=True, capture_output=True)
+    if logs.stdout:
+        print(logs.stdout, flush=True)
+    if logs.stderr:
+        print(logs.stderr, file=sys.stderr, flush=True)
+    raise RuntimeError("the demo /healthz did not answer ok")
+
+
+def _same(left, right, keys):
+    return all(left.get(key) is True and left.get(key) == right.get(key) for key in keys)
 
 
 def main():
+    pep = "--pep" in sys.argv[1:] or os.environ.get("LIVE_PEP", "") in ("1", "true", "yes")
     sts_port = int(os.environ.get("LIVE_STS_PORT") or 18525)
     demo_port = int(os.environ.get("LIVE_DEMO_PORT") or 18625)
     sts_given = bool(os.environ.get("IYA_STS_URL", "").strip())
@@ -642,6 +857,7 @@ def main():
         raise SystemExit("LIVE_STS_PORT and LIVE_DEMO_PORT must not bind 3000, 8081, or 18481 to 18495")
     secret = os.environ.get("ADMIN_API_CLIENT_SECRET") or os.environ.get("STS_ADMIN_API_CLIENT_SECRET") or secrets.token_urlsafe(24)
     password = os.environ.get(PROFILE["password_env"]) or secrets.token_urlsafe(18)
+    denied_password = secrets.token_urlsafe(18) if pep else None
     username = PROFILE["test_user"]
     sts_origin, sts_name = prepare_sts(sts_port, secret)
     demo_origin = f"http://127.0.0.1:{demo_port}"
@@ -662,52 +878,29 @@ def main():
         # changes, and it now carries the chain the install script wrote.
         docker("build", "-t", image, str(context))
         generate_keys(image, generated)
-        configure_demo(config, sts_origin, demo_origin, username, password, secret)
+        configure_demo(config, sts_origin, demo_origin, username, password, secret, pep="central" if pep else None)
         ca_file = generated / "idp-ca.pem"
         if not ca_file.exists():
             raise RuntimeError(f"the install script did not write {ca_file}")
+        pep_result = {}
+        if pep:
+            written = json.loads(config.read_text(encoding="utf-8"))
+            if (written.get("pep") or {}).get("mode") != "central":
+                raise RuntimeError(f"the install script did not write a central pep section: {json.dumps(written.get('pep'))}")
+            pep_result["application"] = local_copy(config, demo_dir / "wsfed.pep-local.json")
+            pep_result["name"] = written["pep"]["name"]
+            create_denied_user(Client(ca_file), sts_origin, secret, denied_password)
         docker("build", "-t", image, str(context))
+        listed = docker("run", "--rm", image, "ls", "-A", "demo/generated", capture_output=True).stdout.split()
+        if listed != ["idp-ca.pem"]:
+            raise RuntimeError(f"the demo image's demo/generated holds {listed}, not only the trust chain")
         baked = docker("run", "--rm", image, "cat", "demo/generated/idp-ca.pem", capture_output=True)
         if baked.stdout != ca_file.read_text(encoding="utf-8"):
             raise RuntimeError("the demo image does not carry the chain the install script wrote")
         chain_count = baked.stdout.count("BEGIN CERTIFICATE")
-        print(f"the demo image carries the {chain_count}-certificate chain at /app/demo/generated/idp-ca.pem", flush=True)
-        docker_rm(demo_name)
-        mounts = []
-        for name in ("rp.key", "rp.crt", "idp-metadata.xml"):
-            mounts += ["-v", f"{generated / name}:/app/demo/generated/{name}:ro"]
-        docker(
-            "run", "-d", "--name", demo_name, "--network", "host",
-            "--user", f"{os.getuid()}:{os.getgid()}",
-            "-e", "HOME=/tmp",
-            *mounts,
-            "-e", f"PORT={demo_port}",
-            "-e", f"PUBLIC_URL={demo_origin}",
-            image,
-            "/opt/demo/wsfed-demo", "--public-url", demo_origin,
-        )
-        deadline = time.time() + 90
-        healthy = False
-        while time.time() < deadline:
-            try:
-                conn = http.client.HTTPConnection("127.0.0.1", demo_port, timeout=3)
-                conn.request("GET", "/healthz")
-                response = conn.getresponse()
-                body = response.read()
-                conn.close()
-                if response.status == 200 and body == b"ok":
-                    healthy = True
-                    break
-            except OSError:
-                pass
-            time.sleep(1)
-        if not healthy:
-            logs = subprocess.run(["docker", "logs", demo_name], check=False, text=True, capture_output=True)
-            if logs.stdout:
-                print(logs.stdout, flush=True)
-            if logs.stderr:
-                print(logs.stderr, file=sys.stderr, flush=True)
-            raise RuntimeError("the demo /healthz did not answer ok")
+        print(f"the demo image carries the {chain_count}-certificate chain at /app/demo/generated/idp-ca.pem, and no key", flush=True)
+        mounts = mounts_for(generated, demo_dir, pep)
+        start_demo(image, demo_name, demo_port, demo_origin, mounts)
         client = Client(ca_file)
         driver = Driver(client, sts_origin, demo_origin, username, password)
         driver.sign_in()
@@ -717,6 +910,9 @@ def main():
             "a signed-in demo polling its stream",
         )
         print(f"signed in as {signed_in.get('subject')}; {signed_in.get('receiver')}", flush=True)
+        if pep:
+            pep_result["central"] = pep_checks(driver, "central")
+            pep_result["central"]["denied"] = denied_checks(sts_origin, demo_origin, ca_file, denied_password)
         token = mint_admin(client, sts_origin, secret)
         session_id = session_id_for(client, sts_origin, token, username)
         emit(client, sts_origin, token, session_id, "credential-change")
@@ -735,7 +931,37 @@ def main():
             ),
             "session-revoked to end the local session",
         )
-        print(json.dumps({"ok": True, "subject": signed_in.get("subject"), "idpCaInImage": chain_count, "events": finished.get("events")}, indent=2))
+        result = {
+            "ok": True,
+            "subject": signed_in.get("subject"),
+            "idpCaInImage": chain_count,
+            "keysInImage": False,
+            "events": finished.get("events"),
+            "ssfClientCertificate": (generated / "ssf-client.crt").exists(),
+        }
+        if pep:
+            start_demo(image, demo_name, demo_port, demo_origin, mounts, env={"WSFED_CONFIG": "/app/" + PEP_LOCAL_CONFIG})
+            local_driver = Driver(Client(ca_file), sts_origin, demo_origin, username, password)
+            local_driver.sign_in()
+            wait_for(
+                local_driver,
+                lambda row: row.get("signedIn") is True and "polling" in str(row.get("receiver") or ""),
+                "a signed-in local-mode demo polling its stream",
+            )
+            local = pep_checks(local_driver, "local")
+            local["denied"] = denied_checks(sts_origin, demo_origin, ca_file, denied_password)
+            token = mint_admin(client, sts_origin, secret)
+            local["policyChange"] = flip_check(local_driver, client, sts_origin, token, pep_result["application"])
+            pages = ("readIs200", "writeIs403", "attributeProtectedIs200")
+            denied_pages = ("attributeProtectedIs403", "readIs200")
+            pep_result["centralEqualsLocal"] = _same(pep_result["central"], local, pages) and _same(
+                pep_result["central"]["denied"], local["denied"], denied_pages
+            )
+            if not pep_result["centralEqualsLocal"]:
+                raise RuntimeError("central and local disagree: " + json.dumps({"central": pep_result["central"], "local": local})[:800])
+            pep_result["local"] = local
+            result["pep"] = pep_result
+        print(json.dumps(result, indent=2))
     finally:
         if sys.exc_info()[0] is not None:
             logs = subprocess.run(["docker", "logs", demo_name], check=False, text=True, capture_output=True)

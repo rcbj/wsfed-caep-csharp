@@ -57,17 +57,17 @@ from configure_iya_sts import files_of, plan_for
 base, with_ssf, off, on, bad = sys.argv[2:]
 files = files_of(base)
 ssf = files_of(with_ssf)
-assert any(call["path"].endswith("/applications/add-certificate") for call in plan_for(ssf, "https://localhost:8081", ""))
-assert not any(call["path"].endswith("/applications/add-certificate") for call in plan_for(files, "https://localhost:8081", ""))
+assert any(call["path"].endswith("/applications/issue-tls-client-certificate") for call in plan_for(ssf, "https://localhost:8081", ""))
+assert not any(call["path"].endswith("/applications/issue-tls-client-certificate") for call in plan_for(files, "https://localhost:8081", ""))
 off_files = files_of(off)
 assert off_files["signals"] is False
 assert off_files["ssf_transmitter"] == "https://localhost:8081"
 assert off_files["realm"] == "http://localhost:3000/"
 assert off_files["reply_url"] == "http://localhost:3000/wsfed"
-assert not any(call["path"].endswith("/applications/add-certificate") for call in plan_for(off_files, "https://localhost:8081", ""))
+assert not any(call["path"].endswith("/applications/issue-tls-client-certificate") for call in plan_for(off_files, "https://localhost:8081", ""))
 assert not any(call["path"].endswith("/roles/add-member") for call in plan_for(off_files, "https://localhost:8081", ""))
 assert "signals" not in files_of(on)
-assert any(call["path"].endswith("/applications/add-certificate") for call in plan_for(files_of(on), "https://localhost:8081", ""))
+assert any(call["path"].endswith("/applications/issue-tls-client-certificate") for call in plan_for(files_of(on), "https://localhost:8081", ""))
 try:
     files_of(bad)
 except ValueError as err:
