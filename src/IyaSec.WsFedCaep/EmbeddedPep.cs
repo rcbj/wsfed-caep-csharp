@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+// Compiled only with the embedded PEP (-p:IyaPep=true), as the Rust crate's
+// `pep` feature.
+#if IYA_PEP
+
 using IyaSec.IyaPep;
 
 namespace IyaSec.WsFed;
@@ -229,3 +233,4 @@ public static class EmbeddedPep
 
     static bool Whole(double number) => !double.IsNaN(number) && !double.IsInfinity(number) && number == Math.Truncate(number);
 }
+#endif

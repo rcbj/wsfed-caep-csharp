@@ -51,6 +51,8 @@ public class SsfTests
         public Dictionary<string, object?> Errs { get; } = new();
         public int Created;
         public List<Dictionary<string, object?>> Streams { get; } = new();
+        public List<Dictionary<string, object?>> Verifications { get; } = new();
+        public int VerifyStatus = 204;
         public RSA Key { get; } = RSA.Create(2048);
         public RSA Other { get; } = RSA.Create(2048);
         public Dictionary<string, object?> Jwk { get; }
@@ -142,6 +144,12 @@ public class SsfTests
                     Streams.Add(stream);
                     body = stream;
                     status = 201;
+                }
+                else if (path == "/ssf/verify" && ctx.Request.HttpMethod == "POST")
+                {
+                    Verifications.Add(parsed ?? new Dictionary<string, object?>());
+                    status = VerifyStatus;
+                    body = new Dictionary<string, object?>();
                 }
                 else if (path.StartsWith("/ssf/poll/", StringComparison.Ordinal))
                 {
@@ -250,6 +258,36 @@ public class SsfTests
         Assert.Contains("does not verify", none.Message);
         var hmac = Assert.Throws<WsFedException>(() => Jws.Verify(SignJws(new Dictionary<string, object?> { ["a"] = 1 }, key, new Dictionary<string, object?> { ["alg"] = "HS256", ["kid"] = "k1" }), keys));
         Assert.Contains("does not verify", hmac.Message);
+    }
+
+    /// <summary>SSF 1.0 section 8.1.4, as the Rust receiver's verify (src/ssf/receiver.rs).</summary>
+    [Fact]
+    public void VerifyAsksTheTransmitterForAVerificationEvent()
+    {
+        using var stub = new Stub();
+        var receiver = new SignalsReceiver(stub.Url, (_, _) => { }, new ReceiverOptions { PollIntervalMs = 60000, Log = new MemLog() });
+        var early = Assert.Throws<WsFedException>(() => receiver.Verify("x"));
+        // Before Start nothing is discovered yet, so nothing is asked.
+        Assert.Equal("ssf", early.Code);
+        Assert.Empty(stub.Verifications);
+        receiver.Start();
+        try
+        {
+            receiver.Verify("check-1");
+            receiver.Verify();
+            Assert.Equal(2, stub.Verifications.Count);
+            Assert.Equal("s1", stub.Verifications[0]["stream_id"]);
+            Assert.Equal("check-1", stub.Verifications[0]["state"]);
+            Assert.False(stub.Verifications[1].ContainsKey("state"));
+            stub.VerifyStatus = 400;
+            var refused = Assert.Throws<WsFedException>(() => receiver.Verify("y"));
+            Assert.Equal("ssf", refused.Code);
+            Assert.Contains("verification answered 400", refused.Message);
+        }
+        finally
+        {
+            receiver.Stop();
+        }
     }
 
     [Fact]
