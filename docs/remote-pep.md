@@ -31,7 +31,7 @@ You need an iya-sts release with embedded-PEP support (iya-sts #2026, #2027 and 
 python3 scripts/configure_iya_sts.py --pep central
 ```
 
-or `--pep local`. A bare `--pep` is local. The account name is `pep-wsfed-csharp`. The application's display name stays `wsfed-caep-csharp demo`. The policy id this script writes is `urn:example:wsfedcsharp-orders`.
+or `--pep local`. A bare `--pep` is local. The account name is `pep-wsfed-csharp`. The application's display name stays `wsfed-caep demo`. The policy id this script writes is `urn:example:wsfedcsharp-orders`.
 
 ### 1. Register the application
 
