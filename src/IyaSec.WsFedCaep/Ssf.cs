@@ -391,6 +391,11 @@ public sealed class SignalsReceiver
     List<Dictionary<string, object?>> _keys = new();
     DateTimeOffset _keysAt;
     bool _running;
+    // Every Stop bumps the epoch (under _gate). A Start that sees it move while
+    // it discovered the stream (a Stop during Start) does not start polling;
+    // a second Start while one is under way returns at once.
+    int _epoch;
+    bool _starting;
     List<string> _ack = new();
     Dictionary<string, Dictionary<string, string>> _errs = new();
     readonly Dictionary<string, List<SignalHandler>> _handlers = new();
@@ -501,15 +506,54 @@ public sealed class SignalsReceiver
         return this;
     }
 
+    /// <summary>The index of the signed-in sessions this receiver tracks.</summary>
+    public MemorySessionIndex SessionIndex => _index;
+
+    /// <summary>Whether the receiver is polling.</summary>
+    public bool Running
+    {
+        get
+        {
+            lock (_gate) return _running;
+        }
+    }
+
+    /// <summary>
+    /// Discovers the transmitter, creates or finds the stream, and starts
+    /// polling. Safe from several threads: one starts, the others return. A
+    /// <see cref="Stop"/> while this runs wins, and polling does not start.
+    /// </summary>
     public void Start()
     {
-        lock (_gate) { if (_running) return; }
+        int mine;
+        lock (_gate)
+        {
+            if (_running || _starting) return;
+            _starting = true;
+            mine = _epoch;
+        }
+        try
+        {
+            StartAs(mine);
+        }
+        finally
+        {
+            lock (_gate) _starting = false;
+        }
+    }
+
+    void StartAs(int mine)
+    {
         var config = Discover();
         lock (_gate) _config = config;
         Jwks(true);
         var stream = EnsureStream();
         var delivery = stream.GetValueOrDefault("delivery") as Dictionary<string, object?>;
         if (Str(delivery, "endpoint_url") == "") throw new WsFedException("ssf", "the stream has no poll endpoint_url");
+        lock (_gate)
+        {
+            if (_epoch != mine) return;
+        }
 #if IYA_PEP
         EventStream? reported = null;
         if (_pep != null)
@@ -532,7 +576,7 @@ public sealed class SignalsReceiver
 #if IYA_PEP
             if (reported != null) _pepStream = reported;
 #endif
-            if (_running) return;
+            if (_running || _epoch != mine) return;
             _running = true;
             started = true;
             _stop = new CancellationTokenSource();
@@ -563,6 +607,7 @@ public sealed class SignalsReceiver
         Task? loop;
         lock (_gate)
         {
+            _epoch++;
             _running = false;
             _stop?.Cancel();
             loop = _loop;

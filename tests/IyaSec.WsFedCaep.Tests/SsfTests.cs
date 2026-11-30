@@ -33,7 +33,7 @@ public class SsfTests
         return h + "." + p + "." + B64(sig);
     }
 
-    sealed class MemLog : ISignalsLog
+    internal sealed class MemLog : ISignalsLog
     {
         public List<string> Errors { get; } = new();
         public void Info(string message) { }
@@ -41,7 +41,7 @@ public class SsfTests
         public void Error(string message) { lock (Errors) Errors.Add(message); }
     }
 
-    sealed class Stub : IDisposable
+    internal sealed class Stub : IDisposable
     {
         readonly object _gate = new();
         readonly Dictionary<string, string> _queue = new();
@@ -57,6 +57,9 @@ public class SsfTests
         public RSA Other { get; } = RSA.Create(2048);
         public Dictionary<string, object?> Jwk { get; }
         public string Url { get; }
+        // When set, discovery waits for it: a test holds a Start inside discovery.
+        public ManualResetEventSlim? DiscoveryGate { get; set; }
+        public ManualResetEventSlim DiscoveryEntered { get; } = new(false);
 
         public Stub()
         {
@@ -101,6 +104,11 @@ public class SsfTests
                 catch { parsed = null; }
             }
             var path = ctx.Request.Url?.AbsolutePath ?? "";
+            if (path == "/.well-known/ssf-configuration")
+            {
+                DiscoveryEntered.Set();
+                DiscoveryGate?.Wait(TimeSpan.FromSeconds(20));
+            }
             object body;
             var status = 200;
             lock (_gate)
@@ -215,7 +223,7 @@ public class SsfTests
         }
     }
 
-    static Login LoginOf(string person, string session) => new()
+    internal static Login LoginOf(string person, string session) => new()
     {
         NameId = person,
         Issuer = "x",
@@ -230,7 +238,7 @@ public class SsfTests
         },
     };
 
-    static Dictionary<string, object?> Complex(string iss, string person, string? session)
+    internal static Dictionary<string, object?> Complex(string iss, string person, string? session)
     {
         var user = new Dictionary<string, object?> { ["format"] = "iss_sub", ["iss"] = iss, ["sub"] = "urn:uuid:" + person };
         var sub = new Dictionary<string, object?> { ["format"] = "complex", ["user"] = user };

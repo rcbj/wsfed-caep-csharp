@@ -23,6 +23,8 @@ sealed class HttpResult
     public string Body { get; init; } = "";
 }
 
+// Every back-channel request. Safe from any thread: the clients are shared
+// and reused (ClientFor). Send blocks the calling thread; SendAsync does not.
 static class HttpSend
 {
     public const int MaxBytes = 2 * 1024 * 1024;
@@ -37,75 +39,11 @@ static class HttpSend
     public static HttpResult Send(string url, string? method, IDictionary<string, string>? headers, string? body, TlsMaterial? tls, string code)
     {
         method ??= "GET";
-        RefuseUnsafeCharacters(url, code);
-        if (!url.StartsWith("https://", StringComparison.Ordinal) && !url.StartsWith("http://", StringComparison.Ordinal))
-            throw new WsFedException(code, url + " is not an http(s) URL");
-        RefusePlainHttpOffLoopback(url, code);
-        using var handler = new HttpClientHandler { AllowAutoRedirect = false };
-        if (url.StartsWith("https://", StringComparison.Ordinal))
-        {
-            X509Certificate2Collection? ca = null;
-            if (!string.IsNullOrEmpty(tls?.Ca))
-            {
-                try { ca = TrustStore(tls!.Ca); }
-                catch { throw new WsFedException(code, url + ": the CA certificate cannot be read"); }
-            }
-            if (!string.IsNullOrEmpty(tls?.Cert) && !string.IsNullOrEmpty(tls?.Key))
-            {
-                try
-                {
-                    var clientCert = X509Certificate2.CreateFromPem(tls!.Cert, tls.Key);
-                    handler.ClientCertificates.Add(clientCert);
-                }
-                catch (Exception ex) { throw new WsFedException(code, url + ": " + ex.Message, ex); }
-            }
-            if (ca != null)
-            {
-                var trusted = ca;
-                var host = HostOf(url);
-                handler.ServerCertificateCustomValidationCallback = (_, cert, _, errors) => Accept(cert, errors, trusted, host);
-            }
-        }
-        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
-        using var request = new HttpRequestMessage(new HttpMethod(method), url);
-        if (headers != null)
-        {
-            foreach (var pair in headers)
-            {
-                if (pair.Key.Equals("content-type", StringComparison.OrdinalIgnoreCase) ||
-                    pair.Key.Equals("content-length", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                request.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
-            }
-        }
-        if (body != null)
-        {
-            var content = new StringContent(body);
-            if (request.Content != null)
-            {
-                foreach (var header in request.Content.Headers)
-                    content.Headers.TryAddWithoutValidation(header.Key, header.Value);
-            }
-            request.Content = content;
-            content.Headers.ContentType = null;
-            if (headers != null && headers.TryGetValue("content-type", out var ctype))
-                content.Headers.TryAddWithoutValidation("content-type", ctype);
-            else if (headers != null)
-            {
-                foreach (var pair in headers)
-                    if (pair.Key.Equals("content-type", StringComparison.OrdinalIgnoreCase))
-                        content.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
-            }
-        }
+        var client = Checked(url, tls, code);
+        using var request = Request(url, method, headers, body);
         HttpResponseMessage response;
         try { response = client.Send(request, HttpCompletionOption.ResponseHeadersRead); }
-        catch (Exception ex)
-        {
-            var text = ex.ToString();
-            if (text.Contains("Timeout", StringComparison.OrdinalIgnoreCase) || text.Contains("timed out", StringComparison.OrdinalIgnoreCase) || ex is TaskCanceledException)
-                throw new WsFedException(code, url + " did not answer within 15 s", ex);
-            throw new WsFedException(code, url + ": " + ex.Message, ex);
-        }
+        catch (Exception ex) { throw Failure(ex, url, code); }
         using (response)
         {
             var stream = response.Content.ReadAsStream();
@@ -121,9 +59,138 @@ static class HttpSend
                     throw new WsFedException(code, url + " answered more than " + MaxBytes + " bytes");
                 raw.Write(buffer, 0, n);
             }
-            var type = response.Content.Headers.ContentType?.ToString() ?? "";
-            return new HttpResult { Status = (int)response.StatusCode, ContentType = type, Body = System.Text.Encoding.UTF8.GetString(raw.ToArray()) };
+            return Result(response, raw.ToArray());
         }
+    }
+
+    /// <summary><see cref="Send"/> without blocking a thread: the same checks and clients, the exchange awaited.</summary>
+    public static async Task<HttpResult> SendAsync(string url, string? method, IDictionary<string, string>? headers, string? body, TlsMaterial? tls, string code, CancellationToken cancel = default)
+    {
+        method ??= "GET";
+        var client = Checked(url, tls, code);
+        using var request = Request(url, method, headers, body);
+        HttpResponseMessage response;
+        try { response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
+        catch (Exception ex) { throw Failure(ex, url, code); }
+        using (response)
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false);
+            var buffer = new byte[8192];
+            using var raw = new MemoryStream();
+            while (true)
+            {
+                int n;
+                try { n = await stream.ReadAsync(buffer, cancel).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
+                catch (Exception ex) { throw new WsFedException(code, url + ": " + ex.Message, ex); }
+                if (n == 0) break;
+                if (raw.Length + n > MaxBytes)
+                    throw new WsFedException(code, url + " answered more than " + MaxBytes + " bytes");
+                raw.Write(buffer, 0, n);
+            }
+            return Result(response, raw.ToArray());
+        }
+    }
+
+    static HttpClient Checked(string url, TlsMaterial? tls, string code)
+    {
+        RefuseUnsafeCharacters(url, code);
+        if (!url.StartsWith("https://", StringComparison.Ordinal) && !url.StartsWith("http://", StringComparison.Ordinal))
+            throw new WsFedException(code, url + " is not an http(s) URL");
+        RefusePlainHttpOffLoopback(url, code);
+        return ClientFor(url, tls, code);
+    }
+
+    static HttpResult Result(HttpResponseMessage response, byte[] raw)
+    {
+        var type = response.Content.Headers.ContentType?.ToString() ?? "";
+        return new HttpResult { Status = (int)response.StatusCode, ContentType = type, Body = System.Text.Encoding.UTF8.GetString(raw) };
+    }
+
+    static WsFedException Failure(Exception ex, string url, string code)
+    {
+        var text = ex.ToString();
+        if (text.Contains("Timeout", StringComparison.OrdinalIgnoreCase) || text.Contains("timed out", StringComparison.OrdinalIgnoreCase) || ex is TaskCanceledException)
+            return new WsFedException(code, url + " did not answer within 15 s", ex);
+        return new WsFedException(code, url + ": " + ex.Message, ex);
+    }
+
+    static HttpRequestMessage Request(string url, string method, IDictionary<string, string>? headers, string? body)
+    {
+        var request = new HttpRequestMessage(new HttpMethod(method), url);
+        if (headers != null)
+        {
+            foreach (var pair in headers)
+            {
+                if (pair.Key.Equals("content-type", StringComparison.OrdinalIgnoreCase) ||
+                    pair.Key.Equals("content-length", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                request.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
+            }
+        }
+        if (body != null)
+        {
+            var content = new StringContent(body);
+            request.Content = content;
+            content.Headers.ContentType = null;
+            if (headers != null && headers.TryGetValue("content-type", out var ctype))
+                content.Headers.TryAddWithoutValidation("content-type", ctype);
+            else if (headers != null)
+            {
+                foreach (var pair in headers)
+                    if (pair.Key.Equals("content-type", StringComparison.OrdinalIgnoreCase))
+                        content.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
+            }
+        }
+        return request;
+    }
+
+    // The clients, shared by every thread and reused for every call. A client
+    // is fixed by what its handler checks: the trust anchors, the host the name
+    // check expects, and the client certificate; the key is a digest of those,
+    // so no key material is kept as a dictionary key. The cache is bounded:
+    // past the cap it is emptied (a client in use is not disposed, and is
+    // collected once its requests end). Pooled connections are recycled every
+    // two minutes, so a DNS change is seen.
+    public const int MaxCachedClients = 64;
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HttpClient> Clients = new(StringComparer.Ordinal);
+
+    static HttpClient ClientFor(string url, TlsMaterial? tls, string code)
+    {
+        var https = url.StartsWith("https://", StringComparison.Ordinal);
+        var anchored = https && !string.IsNullOrEmpty(tls?.Ca);
+        var identity = https && !string.IsNullOrEmpty(tls?.Cert) && !string.IsNullOrEmpty(tls?.Key);
+        var host = anchored ? HostOf(url) : "";
+        var material = (https ? "s" : "p") + "\n" + host + "\n" + (anchored ? tls!.Ca : "") + "\n" + (identity ? tls!.Cert + "\n" + tls.Key : "");
+        var key = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(material)));
+        if (Clients.TryGetValue(key, out var kept)) return kept;
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        };
+        if (identity)
+        {
+            try
+            {
+                var clientCert = X509Certificate2.CreateFromPem(tls!.Cert!, tls.Key!);
+                handler.SslOptions.ClientCertificates = new X509CertificateCollection { clientCert };
+            }
+            catch (Exception ex) { throw new WsFedException(code, url + ": " + ex.Message, ex); }
+        }
+        if (anchored)
+        {
+            X509Certificate2Collection trusted;
+            try { trusted = TrustStore(tls!.Ca!); }
+            catch { throw new WsFedException(code, url + ": the CA certificate cannot be read"); }
+            handler.SslOptions.RemoteCertificateValidationCallback = (_, cert, _, errors) => Accept(cert, errors, trusted, host);
+        }
+        var built = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+        if (Clients.Count >= MaxCachedClients) Clients.Clear();
+        var winner = Clients.GetOrAdd(key, built);
+        if (!ReferenceEquals(winner, built)) built.Dispose();
+        return winner;
     }
 
     // A URL holding whitespace or a control character is refused before it is
