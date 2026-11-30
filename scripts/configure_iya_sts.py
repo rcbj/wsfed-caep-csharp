@@ -61,11 +61,12 @@ ATTRIBUTE_PROTECTED = "attribute-protected"
 OWN_POLICY_IDS = ("urn:example:wsfedcsharp-orders",)
 
 
-def ssf_client_label(files: dict) -> str:
-    """The issue-tls-client-certificate label. The realm sets the certificate CN to the
-    application identifier (the realm URL); the label cannot change that CN."""
-    named = files.get("reply_url") or files.get("realm") or ""
-    return f"wsfed-caep-csharp relying party {named}".strip()
+def ssf_client_label(_files: dict) -> str:
+    """The issue-tls-client-certificate label. iya-sts allows 40 characters
+    (letters, digits, spaces, and ._-()). The reply URL does not fit in that,
+    and the realm already sets the certificate CN to the application identifier,
+    so the label is a fixed name for this receiver."""
+    return "wsfed-caep-csharp demo SSF receiver"
 
 
 def orders_policy(namespace: str = "wsfedcsharp", read_effect: str = "permit") -> str:
@@ -561,7 +562,7 @@ def write_ssf_client_section(config_path: str) -> None:
 
 def issue_ssf_client_certificate(api, get, files: dict, config_path: str) -> bool:
     """Issue the receiver's TLS client certificate. The realm sets CN to the application
-    identifier (the URL it is registered at). The label names this relying party and that URL."""
+    identifier (the URL it is registered at). The label is ssf_client_label, at most 40 characters."""
     import secrets
     key_path, cert_path = files["ssf_client_key"], files["ssf_client_cert"]
     if not key_path or not cert_path:
