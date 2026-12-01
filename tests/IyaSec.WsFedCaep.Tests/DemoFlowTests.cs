@@ -189,9 +189,13 @@ public class DemoFlowTests
             Assert.Equal(refused, Number(pep.GetProperty("refused")));
         }
         var page = Send(app, "GET", "/?tab=pep", sid);
-        Assert.Contains("<th>decisions</th><td>" + decisions + "</td>", page.Body);
-        Assert.Contains("<th>allowed</th><td>" + allowed + "</td>", page.Body);
-        Assert.Contains("<th>refused</th><td>" + refused + "</td>", page.Body);
+        Assert.Contains("<th>Decisions</th><td>" + decisions + "</td>", page.Body);
+        Assert.Contains("<th>Allowed</th><td>" + allowed + "</td>", page.Body);
+        Assert.Contains("<th>Denied</th><td>" + refused + "</td>", page.Body);
+        Assert.Contains("id=\"pep-decisions\"", page.Body);
+        Assert.Contains("id=\"pep-cached-policy\"", page.Body);
+        Assert.Contains("id=\"pep-the-pep\"", page.Body);
+        Assert.Contains("id=\"pep-control-plane\"", page.Body);
         await Task.CompletedTask;
     }
 
