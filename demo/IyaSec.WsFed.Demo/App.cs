@@ -28,7 +28,11 @@ public sealed class App
         "/* SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC */\n" +
         "/* SPDX-License-Identifier: MIT */\n" +
         "body { font-family: sans-serif; margin: 2rem; }\n" +
-        "a.button, button { padding: 0.4rem 0.8rem; }\n";
+        "a.button, button { padding: 0.4rem 0.8rem; }\n" +
+        ".page-tabs { display: flex; gap: 0.25rem; border-bottom: 1px solid var(--line); margin: 1rem 0; }\n" +
+        ".page-tab { padding: 0.5rem 0.9rem; color: var(--muted); text-decoration: none; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; margin-bottom: -1px; }\n" +
+        ".page-tab[aria-selected=\"true\"] { color: var(--fg); border-color: var(--line); background: var(--bg); font-weight: 600; }\n" +
+        ".page-tab .count:not(:empty) { display: inline-block; min-width: 1.4em; padding: 0 0.35em; margin-left: 0.25em; border-radius: 999px; background: var(--accent); color: var(--bg); font-size: 0.75rem; text-align: center; }\n";
 
     static readonly byte[] Gif = Convert.FromBase64String("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
 
@@ -218,6 +222,7 @@ public sealed class App
             ["GET /live-status"] = req => LiveStatus(req.Sid),
             ["GET /login"] = StartLogin,
             ["POST /logout"] = EndSession,
+            ["POST /signals/verify"] = VerifySignals,
             ["GET /FederationMetadata/2007-06/FederationMetadata.xml"] = _ => (200, new List<HeaderField> { new("content-type", "application/samlmetadata+xml") }, Encoding.UTF8.GetBytes(Party.MetadataXml())),
             ["GET /"] = HomePage,
             ["GET /styles.css"] = _ => (200, new List<HeaderField> { new("content-type", "text/css") }, Encoding.UTF8.GetBytes(Styles)),
@@ -357,10 +362,148 @@ public sealed class App
     {
         Login? who = null;
         if (req.Sid != "") who = Current(req.Sid);
-        var page = "<p><a href=\"/login\">Sign in with WS-Federation</a></p>";
-        if (who != null)
-            page = "<p>Signed in as <strong>" + Esc(DisplayName(who)) + "</strong> by " + Esc(who.Issuer) + ".</p><form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
-        return (200, new List<HeaderField> { new("content-type", "text/html; charset=utf-8") }, Encoding.UTF8.GetBytes(Shell(page, who)));
+        if (who == null)
+        {
+            var signedOut = "<p><a href=\"/login\">Sign in with WS-Federation</a></p>";
+            return (200, new List<HeaderField> { new("content-type", "text/html; charset=utf-8") }, Encoding.UTF8.GetBytes(Shell(signedOut, null)));
+        }
+        var tab = TabOf(QueryOf(req.Target, "tab"));
+        List<(string Type, string Jti)> seen;
+        lock (_sessions) seen = _events.ToList();
+        var identity = "<p>Signed in as <strong>" + Esc(DisplayName(who)) + "</strong> by " + Esc(who.Issuer) + ".</p><form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
+        var panel = tab switch
+        {
+            "events" => EventsPanel(QueryOf(req.Target, "verify"), seen),
+            "pep" => PolicyPanel(),
+            _ => identity,
+        };
+        var page = SectionTabs(tab, seen.Count) + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + tab + "\">" + panel + "</div>";
+        return (200, new List<HeaderField> { new("content-type", "text/html; charset=utf-8"), new("cache-control", "no-store") }, Encoding.UTF8.GetBytes(Shell(page, who)));
+    }
+
+    static string TabOf(string asked) => asked is "events" or "pep" ? asked : "identity";
+
+    static string QueryOf(string target, string name)
+    {
+        var cut = target.IndexOf('?');
+        if (cut < 0 || cut + 1 >= target.Length) return "";
+        foreach (var part in target[(cut + 1)..].Split('&'))
+        {
+            if (part.Length == 0) continue;
+            var eq = part.IndexOf('=');
+            var key = Uri.UnescapeDataString((eq < 0 ? part : part[..eq]).Replace("+", " ", StringComparison.Ordinal));
+            if (!key.Equals(name, StringComparison.Ordinal)) continue;
+            if (eq < 0) return "";
+            return Uri.UnescapeDataString(part[(eq + 1)..].Replace("+", " ", StringComparison.Ordinal));
+        }
+        return "";
+    }
+
+    static string SectionTabs(string active, int count)
+    {
+        var shown = count == 0 ? "" : count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var events = "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>";
+        return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">"
+            + TabLink("identity", "Identity", active)
+            + TabLink("events", events, active)
+            + TabLink("pep", "Policy enforcement", active)
+            + "</nav>";
+    }
+
+    static string TabLink(string id, string label, string active)
+    {
+        var selected = id == active ? "true" : "false";
+        return "<a class=\"page-tab\" role=\"tab\" href=\"/?tab=" + id + "\" aria-selected=\"" + selected + "\">" + label + "</a>";
+    }
+
+    static string EventsPanel(string verify, List<(string Type, string Jti)> items)
+    {
+        var notice = verify switch
+        {
+            "sent" => "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>",
+            "refused" => "<p class=\"problem\">The transmitter refused the verification request.</p>",
+            _ => "",
+        };
+        var list = "";
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            var jti = items[i].Jti.Length == 0 ? "" : "<p><small>jti " + Esc(items[i].Jti) + "</small></p>";
+            list += "<li class=\"log-item\"><p>" + Esc(items[i].Type) + "</p>" + jti + "</li>";
+        }
+        if (list.Length == 0) list = "<li class=\"empty\">No CAEP or RISC event yet.</li>";
+        return notice
+            + "<form id=\"verify-form\" method=\"post\" action=\"/signals/verify\"><button type=\"submit\">Request verification event</button></form>"
+            + "<ul class=\"log\" id=\"log\">" + list + "</ul>";
+    }
+
+    (int, List<HeaderField>, byte[]) VerifySignals(Req req)
+    {
+        if (req.Sid == "" || Current(req.Sid) == null)
+            return (303, new List<HeaderField> { new("location", "/"), new("cache-control", "no-store") }, Array.Empty<byte>());
+        var outcome = "refused";
+        var receiver = Receiver;
+        if (receiver != null)
+        {
+            try
+            {
+                receiver.Verify("demo-" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture));
+                outcome = "sent";
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("ssf: verification request refused: " + ex.Message);
+            }
+        }
+        return (303, new List<HeaderField> { new("location", "/?tab=events&verify=" + outcome), new("cache-control", "no-store") }, Array.Empty<byte>());
+    }
+
+    string PolicyPanel()
+    {
+#if IYA_PEP
+        var status = EmbeddedPep.StatusMap(Party.Pep);
+        if (status == null)
+            return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+        return "<h2>Policy enforcement</h2><table class=\"facts\">" + FactRows(status) + "</table>";
+#else
+        return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+#endif
+    }
+
+    static readonly string[] StatusKeys =
+    {
+        "name", "mode", "application", "registered", "running", "holdsPolicy", "policyCount",
+        "decisions", "allowed", "refused", "denied", "unavailable", "syncToken", "eventStream",
+        "eventsReceived", "lastError", "keyThumbprint", "pdpUrl", "catalogueSubjectProperties",
+        "enabled", "why", "configured",
+    };
+
+    static string FactRows(IReadOnlyDictionary<string, object?> status)
+    {
+        var rows = new StringBuilder();
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in StatusKeys)
+        {
+            if (!status.ContainsKey(key)) continue;
+            used.Add(key);
+            rows.Append(FactRow(key, status[key]));
+        }
+        foreach (var pair in status)
+        {
+            if (used.Contains(pair.Key)) continue;
+            rows.Append(FactRow(pair.Key, pair.Value));
+        }
+        return rows.ToString();
+    }
+
+    static string FactRow(string key, object? value) =>
+        "<tr><th>" + Esc(key) + "</th><td>" + Esc(FactText(value)) + "</td></tr>";
+
+    static string FactText(object? value)
+    {
+        if (value == null) return "";
+        if (value is string text) return text;
+        if (value is bool bit) return bit ? "true" : "false";
+        return Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? "";
     }
 
     /// <summary>Stops the receiver and the embedded PEP. Safe when either was never started.</summary>

@@ -287,6 +287,10 @@ public class PepTests
         var home = app.Handle("GET", "/", new Dictionary<string, string> { ["cookie"] = "sid=" + sid }, Array.Empty<byte>());
         var homePage = Encoding.UTF8.GetString(home.body);
         Assert.Contains("Signed in as <strong>alice-1234</strong>", homePage);
+        Assert.Contains("role=\"tablist\"", homePage);
+        Assert.Contains(">Identity</a>", homePage);
+        Assert.Contains("CAEP &amp; RISC events", homePage);
+        Assert.Contains(">Policy enforcement</a>", homePage);
         Assert.Contains(StubIdp.IdPEntity, homePage);
 
         var order = app.Handle("GET", "/orders/42", new Dictionary<string, string> { ["cookie"] = "sid=" + sid }, Array.Empty<byte>());
