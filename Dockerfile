@@ -2,23 +2,38 @@
 # SPDX-License-Identifier: MIT
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
+# IyaSec.IyaPep is not on nuget.org. Both stages that restore pack it from the
+# commit iya-pep.commit names (scripts/pack_iya_pep.sh) into /nupkg, the only
+# source nuget.config lets it come from. The embedded PEP is optional
+# (-p:IyaPep=true, Directory.Build.props): the test stage runs the suite with
+# it, where the PEP tests run and none skips, and then without it, where a pep
+# section must be refused. The demo is built with it.
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS test
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl \
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+COPY iya-pep.commit scripts/pack_iya_pep.sh /pep/
+RUN sh /pep/pack_iya_pep.sh /pep/iya-pep.commit /nupkg
 WORKDIR /src
 COPY . .
-RUN dotnet test --nologo
+RUN dotnet test --nologo -p:IyaPep=true \
+ && find . -type d \( -name bin -o -name obj \) -prune -exec rm -rf {} + \
+ && dotnet test --nologo
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY iya-pep.commit scripts/pack_iya_pep.sh /pep/
+RUN sh /pep/pack_iya_pep.sh /pep/iya-pep.commit /nupkg
 WORKDIR /src
+COPY nuget.config Directory.Build.props ./
 COPY src src
 COPY demo/IyaSec.WsFed.Demo demo/IyaSec.WsFed.Demo
-RUN dotnet publish demo/IyaSec.WsFed.Demo/IyaSec.WsFed.Demo.csproj -c Release -o /opt/demo --nologo \
- && dotnet publish src/IyaSec.WsFed.Cli/IyaSec.WsFed.Cli.csproj -c Release -o /opt/cli --nologo
+RUN dotnet publish demo/IyaSec.WsFed.Demo/IyaSec.WsFed.Demo.csproj -c Release -o /opt/demo --nologo -p:IyaPep=true \
+ && dotnet publish src/IyaSec.WsFed.Cli/IyaSec.WsFed.Cli.csproj -c Release -o /opt/cli --nologo -p:IyaPep=true
 
 FROM mcr.microsoft.com/dotnet/runtime:10.0
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*

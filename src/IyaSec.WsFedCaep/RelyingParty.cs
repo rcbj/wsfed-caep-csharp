@@ -3,6 +3,9 @@
 
 using System.Security.Cryptography;
 using System.Text;
+#if IYA_PEP
+using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.WsFed;
 
@@ -40,23 +43,102 @@ public sealed class RelyingParty
 
     public Resolved Config { get; }
     public IdPMetadata? Idp { get; private set; }
-    readonly MemoryReplayCache _replay = new();
+    /// <summary>Whether this build carries the embedded PEP (<c>-p:IyaPep=true</c>).</summary>
+#if IYA_PEP
+    public const bool PepBuilt = true;
+#else
+    public const bool PepBuilt = false;
+#endif
+#if IYA_PEP
+    /// <summary>The embedded PEP, when the configuration has a pep section.</summary>
+    public Pep? Pep { get; private set; }
+#endif
+    readonly IReplayCache _replay;
 
-    RelyingParty(Resolved config) { Config = config; }
-
-    public static RelyingParty Create(IDictionary<string, object?> config, string? baseDir)
+    RelyingParty(Resolved config, IReplayCache? replay)
     {
-        var party = new RelyingParty(WsfedConfig.Resolve(config, baseDir));
+        Config = config;
+        _replay = replay ?? new MemoryReplayCache();
+    }
+
+    /// <summary>
+    /// Builds a relying party. <paramref name="replay"/> is where accepted
+    /// assertion ids are kept; the default is this process's own
+    /// <see cref="MemoryReplayCache"/>, and several processes pass one shared store.
+    /// </summary>
+    public static RelyingParty Create(IDictionary<string, object?> config, string? baseDir, IReplayCache? replay = null)
+    {
+        var party = new RelyingParty(WsfedConfig.Resolve(config, baseDir), replay);
         party.RefreshMetadata();
+        party.StartPep();
         return party;
     }
 
-    public static RelyingParty FromFile(string path, IDictionary<string, object?>? overrides)
+    public static RelyingParty FromFile(string path, IDictionary<string, object?>? overrides, IReplayCache? replay = null)
     {
-        var party = new RelyingParty(WsfedConfig.ReadFile(path, overrides));
+        var party = new RelyingParty(WsfedConfig.ReadFile(path, overrides), replay);
         party.RefreshMetadata();
+        party.StartPep();
         return party;
     }
+
+#if IYA_PEP
+    void StartPep()
+    {
+        var issuer = Idp == null || string.IsNullOrEmpty(Idp.EntityId) ? "" : Idp.EntityId;
+        Pep = EmbeddedPep.Build(Config, issuer);
+        if (Pep == null) return;
+        try { Pep.Start(); }
+        catch (WsFedException) { throw; }
+        catch (Exception ex) { throw new WsFedException("config", EmbeddedPep.Detail(ex), ex); }
+    }
+
+    /// <summary>
+    /// One access for a validated sign-in. With no pep section the answer is
+    /// Unavailable: nothing here permits by default. Never throws once the
+    /// PEP package is installed.
+    /// </summary>
+    public Decision Decide(Login login, Access access)
+    {
+        try
+        {
+            if (Pep == null) return Decision.Unavailable("no pep section is configured");
+            return Pep.Decide(EmbeddedPep.SubjectOf(login), access);
+        }
+        catch (Exception ex)
+        {
+            return Decision.Unavailable(EmbeddedPep.Detail(ex));
+        }
+    }
+
+    /// <summary>
+    /// Decide for the sign-in kept under <paramref name="localId"/> and tracked
+    /// with <paramref name="receiver"/>. A session the receiver no longer tracks,
+    /// or one whose SessionNotOnOrAfter is now or past, is denied without asking.
+    /// A null SessionNotOnOrAfter is not denied for that reason.
+    /// </summary>
+    public Decision DecideSession(SignalsReceiver? receiver, string localId, Login login, Access access)
+    {
+        try
+        {
+            if (EmbeddedPep.SessionEnded(login))
+                return Decision.Deny("the identity provider's session has ended");
+            if (receiver == null || !receiver.IsTracked(localId))
+                return Decision.Deny("no signed-in session");
+            return Decide(login, access);
+        }
+        catch (Exception ex)
+        {
+            return Decision.Unavailable(EmbeddedPep.Detail(ex));
+        }
+    }
+#else
+    // Without the embedded PEP a pep section never gets this far: the
+    // configuration refuses it (WsfedConfig.PepNotBuilt).
+    void StartPep()
+    {
+    }
+#endif
 
     public IdPMetadata RefreshMetadata()
     {
@@ -76,6 +158,19 @@ public sealed class RelyingParty
             catch (Exception ex) { throw new WsFedException("metadata", "the identity provider metadata file " + source + " cannot be read", ex); }
         }
         var meta = Metadata.Read(xml, Config.IdPEntityId);
+        Idp = meta;
+        return meta;
+    }
+
+    /// <summary><see cref="RefreshMetadata"/> with a metadata URL fetched without blocking a thread.</summary>
+    public async Task<IdPMetadata> RefreshMetadataAsync(CancellationToken cancel = default)
+    {
+        var source = Config.IdPMetadata;
+        if (!source.StartsWith("http://", StringComparison.Ordinal) && !source.StartsWith("https://", StringComparison.Ordinal)) return RefreshMetadata();
+        TlsMaterial? tls = string.IsNullOrEmpty(Config.IdPCa) ? null : new TlsMaterial { Ca = Config.IdPCa };
+        var answer = await HttpSend.SendAsync(source, "GET", new Dictionary<string, string> { ["accept"] = "application/samlmetadata+xml, application/xml, text/xml" }, null, tls, "metadata", cancel).ConfigureAwait(false);
+        if (answer.Status != 200) throw new WsFedException("metadata", source + " answered HTTP " + answer.Status);
+        var meta = Metadata.Read(answer.Body, Config.IdPEntityId);
         Idp = meta;
         return meta;
     }

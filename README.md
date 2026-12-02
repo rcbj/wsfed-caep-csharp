@@ -34,9 +34,24 @@ docker run --rm --user "$(id -u):$(id -g)" \
   wsfed-caep metadata --config demo/wsfed.json
 ```
 
-The generated certificate's common name defaults to `wsfed-caep-nodejs relying party` plus the realm, cut at 64 characters.
+The generated certificate is `CN=wsfed-caep-csharp demo RP` (or `--cn`), `OU=` the realm (cut at 64 characters), with the realm as a subjectAltName URI. The realm is `--realm`, else the configuration's, moved to `--public-url` (or `PUBLIC_URL`, else `PORT`) as the demo moves it. The Shared Signals client certificate is issued by the realm: its common name is the application identifier (the URL the relying party is registered at). The issue label is `wsfed-caep-csharp demo SSF receiver` (iya-sts allows 40 characters, so the label does not include the reply URL). See [docs/remote-pep.md](docs/remote-pep.md).
+
+**The embedded PEP is optional**, as the Rust crate's `pep` feature. A plain `dotnet build` has none and refuses a `pep` section (`WsfedConfig.PepNotBuilt`). `-p:IyaPep=true` builds it in, against `IyaSec.IyaPep` packed from the `iya-pep-csharp` commit in `iya-pep.commit` (`scripts/pack_iya_pep.sh iya-pep.commit /nupkg`). The images and the released package are built with it; the package carries `IyaSec.IyaPep.dll` itself. See [docs/remote-pep.md](docs/remote-pep.md).
 
 **Plain http.** Federation metadata from a URL and every Shared Signals transmitter call (configuration, JWKS, stream, poll) use https. A plain `http://` URL is refused before any connection unless its host is loopback (`127.0.0.0/8`, `::1`, `localhost`), because metadata carries the signing keys and Shared Signals carry SETs and the bearer token. Redirects are not followed. A URL with userinfo is never loopback, and a URL holding whitespace or a control character is refused. The `WsFedException` keeps the fetch's code (`metadata`, `ssf`) and its message names the scheme and host only. There is no opt-out. The relying party's own realm and reply URL may stay http: they are never fetched.
+
+## Thread safety
+
+Build **one `RelyingParty` and one `SignalsReceiver` per process** and share them across every request thread. Each user's state (the pending request id, the login) belongs in that user's own session, never in a shared field.
+
+| Object | Shared across threads? | |
+|---|---|---|
+| `RelyingParty` | Yes | `Login`, `HandleReply`, `IsSignOutCleanup`, `Logout`, `RefreshMetadata` and `Decide` may run at once. An assertion is accepted once, whichever thread presents it. |
+| `IReplayCache` / `MemoryReplayCache` | Yes | `MemoryReplayCache` is per process. Several processes behind a load balancer pass their own `IReplayCache` over a shared store to `RelyingParty.Create` or `FromFile`; its `CheckAndRecord` must be one atomic insert-if-absent. |
+| `MemorySessionIndex` | Yes | Every member takes one lock. |
+| `SignalsReceiver` | Yes | `Track`, `Untrack`, `On`, `PollOnce`, `Start` and `Stop` may run at once. Concurrent `Start` calls start one poll; a `Stop` during `Start` wins. |
+| The back channel | Yes | One `HttpClient` per trust setting, reused for every call, its connections recycled every two minutes. `RefreshMetadata` and the receiver's calls block the calling thread; `RefreshMetadataAsync` does not. |
+| `Login`, `LoginRequest` | No | Values for one sign-in. |
 
 ## Tests
 
@@ -46,7 +61,7 @@ docker build --target test .
 
 The suite runs in a container.
 
-`dotnet test` covers the stub IdP (a signed SAML assertion the library accepts), replay, metadata, the self-signed certificate, the SSF poll receiver, the setup script's signals behavior, the setup script writing the whole trust chain where `idpCa` points, the library taking that file as its trust store (and refusing a chain from another root, or a certificate that chains to it but names another host), the demo handler, and `GET /live-status`. No live iya-sts.
+`dotnet test` covers the stub IdP (a signed SAML assertion the library accepts), replay, metadata, the self-signed certificate, the SSF poll receiver, the setup script's signals behavior, the setup script writing the whole trust chain where `idpCa` points, the library taking that file as its trust store (and refusing a chain from another root, or a certificate that chains to it but names another host), the embedded PEP (subject mapping, a local decision, and the AuthZEN table; those tests do not skip), the demo handler, and `GET /live-status`. No live iya-sts.
 
 ## The iya-sts TLS trust chain (`idpCa`)
 
@@ -78,6 +93,8 @@ iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. 
 `src/IyaSec.WsFedCaep/` library. `demo/` HTTP handler. `src/IyaSec.WsFed.Cli/` command line. `scripts/configure_iya_sts.py` registers the demo with iya-sts and writes the `idpCa` trust chain; the container `PORT` wins over the shell `PORT`, and an explicit public URL wins over both. `scripts/trust_chain.py` fetches the chain. `scripts/live_iya_sts.py` is the live sign-in. `Dockerfile` and comment-free `docker-compose.yml` use `network_mode: host`, `ENV PORT=3000`, and a health check of `http://127.0.0.1:${PORT}/healthz`.
 
 ## Demo
+
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**Request verification event**), and **Policy enforcement** (four panes: Decisions, Cached policy, The PEP, and Control plane). [docs/remote-pep.md](docs/remote-pep.md) describes them.
 
 `PORT` defaults to 3000. Loopback realm and reply URLs follow the running port. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `200` and `ok` before the identity provider is dialed. `GET /live-status` is described under Live sign-in. The page links to `/login`, which redirects with `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`. The reply URL handles the POST and sign-out cleanup. `POST /logout` signs out. Demo JSON uses `file:` placeholders and omits `signals`. Do not commit `demo/generated`.
 

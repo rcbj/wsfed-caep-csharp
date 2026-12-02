@@ -86,6 +86,10 @@ public class HttpTests
             var home = client.SendAsync(Get(baseUrl + "/", "sid=" + sid)).GetAwaiter().GetResult();
             var page = home.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             Assert.Contains("Signed in as <strong>alice-1234</strong>", page);
+            Assert.Contains("role=\"tablist\"", page);
+            Assert.Contains(">Identity</a>", page);
+            Assert.Contains("CAEP &amp; RISC events", page);
+            Assert.Contains(">Policy enforcement</a>", page);
             Assert.Contains(StubIdp.IdPEntity, page);
             var cleanup = client.SendAsync(Get(baseUrl + "/wsfed?wa=wsignoutcleanup1.0", "sid=" + sid)).GetAwaiter().GetResult();
             Assert.Equal("image/gif", cleanup.Content.Headers.ContentType?.MediaType);

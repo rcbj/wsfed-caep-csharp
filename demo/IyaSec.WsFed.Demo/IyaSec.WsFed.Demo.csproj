@@ -14,4 +14,7 @@ SPDX-License-Identifier: MIT
   <ItemGroup>
     <ProjectReference Include="..\..\src\IyaSec.WsFedCaep\IyaSec.WsFedCaep.csproj" />
   </ItemGroup>
+  <ItemGroup Condition="'$(IyaPep)' == 'true'">
+    <PackageReference Include="IyaSec.IyaPep" Version="$(IyaPepVersion)" />
+  </ItemGroup>
 </Project>

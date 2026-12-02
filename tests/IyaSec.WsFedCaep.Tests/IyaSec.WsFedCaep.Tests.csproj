@@ -19,4 +19,7 @@ SPDX-License-Identifier: MIT
     <ProjectReference Include="..\..\src\IyaSec.WsFedCaep\IyaSec.WsFedCaep.csproj" />
     <ProjectReference Include="..\..\demo\IyaSec.WsFed.Demo\IyaSec.WsFed.Demo.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="resources\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

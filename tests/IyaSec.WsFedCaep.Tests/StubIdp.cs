@@ -21,6 +21,8 @@ public sealed class AssertionOptions
     public string ExtraAttributes { get; set; } = "";
     public bool BareConfirmation { get; set; }
     public bool NoConditionsExpiry { get; set; }
+    // When set, the AuthnStatement carries SessionNotOnOrAfter this far ahead.
+    public TimeSpan? SessionNotOnOrAfter { get; set; }
 }
 
 public sealed class Made
@@ -143,7 +145,8 @@ public static class StubIdp
                   "<saml:Attribute Name=\"" + Claims + "/emailaddress\" FriendlyName=\"mail\"><saml:AttributeValue>alice@example.com</saml:AttributeValue></saml:Attribute>" +
                   "<saml:Attribute Name=\"http://schemas.microsoft.com/ws/2008/06/identity/claims/role\"><saml:AttributeValue>staff</saml:AttributeValue><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>" +
                   opts.ExtraAttributes + "</saml:AttributeStatement>" +
-                  "<saml:AuthnStatement AuthnInstant=\"" + Iso(TimeSpan.FromSeconds(-1)) + "\" SessionIndex=\"" + session + "\">" +
+                  "<saml:AuthnStatement AuthnInstant=\"" + Iso(TimeSpan.FromSeconds(-1)) + "\" SessionIndex=\"" + session + "\"" +
+                  (opts.SessionNotOnOrAfter is { } until ? " SessionNotOnOrAfter=\"" + Iso(until) + "\"" : "") + ">" +
                   "<saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>" +
                   "</saml:Assertion>";
         return new Made { Xml = xml, Id = aid };

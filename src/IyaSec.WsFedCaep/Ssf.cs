@@ -5,6 +5,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+#if IYA_PEP
+using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.WsFed;
 
@@ -156,6 +159,20 @@ public sealed class MemorySessionIndex
 
     public void Remove(string localId) { lock (_gate) _sessions.Remove(localId); }
 
+    /// <summary>Tracked and not past its expiry. An expired row is dropped.</summary>
+    public bool Contains(string localId) => Find(session => session.LocalId == localId).Contains(localId);
+
+    /// <summary>Removes the row even when it has expired, so untrack always forgets it.</summary>
+    public Session? Take(string localId)
+    {
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(localId, out var session)) return null;
+            _sessions.Remove(localId);
+            return session;
+        }
+    }
+
     public List<string> ByPerson(string person) => Find(session => session.Person == person);
     public List<string> ByEmail(string email)
     {
@@ -249,6 +266,12 @@ public sealed class ReceiverOptions
     public int PollIntervalMs { get; set; }
     public int MaxEvents { get; set; }
     public ISignalsLog? Log { get; set; }
+    /// <summary>Add Subject and Remove Subject. On unless the caller sets false.</summary>
+    public bool AddSubjects { get; set; } = true;
+#if IYA_PEP
+    /// <summary>The embedded PEP, when the receiver should keep its stream state.</summary>
+    public IyaSec.IyaPep.Pep? Pep { get; set; }
+#endif
 }
 
 public static class Jws
@@ -350,6 +373,17 @@ public sealed class SignalsReceiver
     readonly int _pollIntervalMs;
     readonly int _maxEvents;
     readonly ISignalsLog _log;
+    readonly bool _addSubjects;
+#if IYA_PEP
+    readonly IyaSec.IyaPep.Pep? _pep;
+    IyaSec.IyaPep.EventStream? _pepStream;
+#endif
+    readonly object _health = new();
+    long _subjectsAdded;
+    long _subjectsRemoved;
+    long _subjectsRefused;
+    long _subjectsFailed;
+    string _subjectsLastError = "";
     readonly object _gate = new();
     readonly object _pollGate = new();
     Dictionary<string, object?>? _config;
@@ -357,6 +391,11 @@ public sealed class SignalsReceiver
     List<Dictionary<string, object?>> _keys = new();
     DateTimeOffset _keysAt;
     bool _running;
+    // Every Stop bumps the epoch (under _gate). A Start that sees it move while
+    // it discovered the stream (a Stop during Start) does not start polling;
+    // a second Start while one is under way returns at once.
+    int _epoch;
+    bool _starting;
     List<string> _ack = new();
     Dictionary<string, Dictionary<string, string>> _errs = new();
     readonly Dictionary<string, List<SignalHandler>> _handlers = new();
@@ -390,14 +429,68 @@ public sealed class SignalsReceiver
         _pollIntervalMs = opts.PollIntervalMs == 0 ? 5000 : opts.PollIntervalMs;
         _maxEvents = opts.MaxEvents == 0 ? 50 : opts.MaxEvents;
         _log = opts.Log ?? new ConsoleLog();
+        _addSubjects = opts.AddSubjects;
+#if IYA_PEP
+        Pep? kept = null;
+        if (opts.Pep != null)
+        {
+            // The receiver's TLS key and the PEP's assertion key are different
+            // credentials. SigningKey.PemThumbprint is the comparison; a key that
+            // is not a PEM compares as nothing and is not refused here.
+            var client = SigningKey.PemThumbprint(opts.Key);
+            var theirs = opts.Pep.KeyThumbprint();
+            if (!string.IsNullOrEmpty(client) && !string.IsNullOrEmpty(theirs) && client == theirs)
+                throw new WsFedException("config", "the receiver's TLS client key is pep.assertionKey; the PEP needs a key of its own");
+            if (EmbeddedPep.WantsEvents(opts.Pep))
+            {
+                kept = opts.Pep;
+                var policyPep = opts.Pep;
+                if (!_eventsRequested.Contains(Pep.PoliciesChangedEvent))
+                    _eventsRequested.Add(Pep.PoliciesChangedEvent);
+                var eventName = Pep.PoliciesChangedEvent;
+                On(eventName, evt =>
+                {
+                    try { policyPep.OnPolicyEvent(EmbeddedPep.PayloadNode(evt.Payload)); }
+                    catch (Exception ex)
+                    {
+                        _log.Warn("ssf: a handler for " + eventName + " threw (the SET is still acknowledged): " + ex.Message);
+                    }
+                });
+            }
+        }
+        _pep = kept;
+#endif
     }
 
     public Dictionary<string, object?>? Stream { get { lock (_gate) return _stream; } }
 
-    public void Track(string localId, Login? login, DateTimeOffset? expiresAt = null) =>
-        _index.Add(MemorySessionIndex.TrackedFrom(localId, login, _subjectAttribute, expiresAt));
+    public void Track(string localId, Login? login, DateTimeOffset? expiresAt = null)
+    {
+        var session = MemorySessionIndex.TrackedFrom(localId, login, _subjectAttribute, expiresAt);
+        _index.Add(session);
+        SubjectCall(true, session);
+    }
 
-    public void Untrack(string localId) => _index.Remove(localId);
+    public void Untrack(string localId) => Forget(localId);
+
+    /// <summary>Tracked, not untracked, not past its expiry, and not ended by an event.</summary>
+    public bool IsTracked(string localId) => _index.Contains(localId);
+
+    /// <summary>What Add Subject and Remove Subject have done since the receiver was made.</summary>
+    public Dictionary<string, object?> SubjectsHealth()
+    {
+        lock (_health)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["added"] = _subjectsAdded,
+                ["removed"] = _subjectsRemoved,
+                ["refused"] = _subjectsRefused,
+                ["failed"] = _subjectsFailed,
+                ["last_error"] = _subjectsLastError,
+            };
+        }
+    }
 
     public SignalsReceiver On(string eventType, SignalHandler handler)
     {
@@ -413,9 +506,44 @@ public sealed class SignalsReceiver
         return this;
     }
 
+    /// <summary>The index of the signed-in sessions this receiver tracks.</summary>
+    public MemorySessionIndex SessionIndex => _index;
+
+    /// <summary>Whether the receiver is polling.</summary>
+    public bool Running
+    {
+        get
+        {
+            lock (_gate) return _running;
+        }
+    }
+
+    /// <summary>
+    /// Discovers the transmitter, creates or finds the stream, and starts
+    /// polling. Safe from several threads: one starts, the others return. A
+    /// <see cref="Stop"/> while this runs wins, and polling does not start.
+    /// </summary>
     public void Start()
     {
-        lock (_gate) { if (_running) return; }
+        int mine;
+        lock (_gate)
+        {
+            if (_running || _starting) return;
+            _starting = true;
+            mine = _epoch;
+        }
+        try
+        {
+            StartAs(mine);
+        }
+        finally
+        {
+            lock (_gate) _starting = false;
+        }
+    }
+
+    void StartAs(int mine)
+    {
         var config = Discover();
         lock (_gate) _config = config;
         Jwks(true);
@@ -424,27 +552,90 @@ public sealed class SignalsReceiver
         if (Str(delivery, "endpoint_url") == "") throw new WsFedException("ssf", "the stream has no poll endpoint_url");
         lock (_gate)
         {
+            if (_epoch != mine) return;
+        }
+#if IYA_PEP
+        EventStream? reported = null;
+        if (_pep != null)
+        {
+            bool carried;
+            if (stream.GetValueOrDefault("events_delivered") is List<object?>)
+                carried = Carries(stream, "events_delivered");
+            else if (stream.GetValueOrDefault("events_requested") is List<object?>)
+                carried = Carries(stream, "events_requested");
+            else
+                carried = true;
+            reported = carried ? EventStream.Requested : EventStream.Excluded;
+            ReportPepStream(reported);
+        }
+#endif
+        var started = false;
+        lock (_gate)
+        {
             _stream = stream;
-            if (_running) return;
+#if IYA_PEP
+            if (reported != null) _pepStream = reported;
+#endif
+            if (_running || _epoch != mine) return;
             _running = true;
+            started = true;
             _stop = new CancellationTokenSource();
             var token = _stop.Token;
             var delivered = stream.GetValueOrDefault("events_delivered") as List<object?>;
             _log.Info("ssf: polling stream " + Str(stream, "stream_id") + " at " + Str(delivery, "endpoint_url") + ", delivering " + (delivered?.Count ?? 0) + " event type(s)");
             _loop = Task.Run(() => Loop(token));
         }
+        // The application itself is a subject for the life of the receiver.
+        // A person is added at sign-in and removed when their last sign-in ends.
+#if IYA_PEP
+        if (started && _addSubjects && _pep != null)
+        {
+            string? application = null;
+            try { application = _pep.Config().Application; }
+            catch (Exception) { application = null; }
+            if (!string.IsNullOrEmpty(application))
+                SendSubject(true, new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = application });
+        }
+#else
+        _ = started;
+#endif
     }
 
     public void Stop()
     {
+        ReportPepDown();
         Task? loop;
         lock (_gate)
         {
+            _epoch++;
             _running = false;
             _stop?.Cancel();
             loop = _loop;
         }
         try { loop?.Wait(TimeSpan.FromSeconds(20)); } catch (AggregateException) { }
+    }
+
+    /// <summary>
+    /// Asks the transmitter for a verification event on this stream (SSF 1.0
+    /// section 8.1.4). The event arrives on the stream like any other,
+    /// carrying <paramref name="state"/> back when one was given. Needs a
+    /// started receiver.
+    /// </summary>
+    public void Verify(string state = "")
+    {
+        string endpoint;
+        string streamId;
+        lock (_gate)
+        {
+            endpoint = Str(_config, "verification_endpoint");
+            streamId = Str(_stream, "stream_id");
+        }
+        if (endpoint == "") throw new WsFedException("ssf", "the transmitter publishes no verification_endpoint");
+        if (streamId == "") throw new WsFedException("ssf", "the receiver has no stream yet: start it first");
+        var body = new Dictionary<string, object?> { ["stream_id"] = streamId };
+        if (!string.IsNullOrEmpty(state)) body["state"] = state;
+        var (status, _) = Call("POST", endpoint, body);
+        if (status != 200 && status != 204) throw new WsFedException("ssf", "verification answered " + status);
     }
 
     void Loop(CancellationToken token)
@@ -494,8 +685,16 @@ public sealed class SignalsReceiver
             if (current.Error != null) throw current.Error;
             return current.Result;
         }
-        try { current.Result = PollNow(); }
-        catch (Exception ex) { current.Error = ex; }
+        try
+        {
+            current.Result = PollNow();
+            ReportPepCurrent();
+        }
+        catch (Exception ex)
+        {
+            ReportPepDown();
+            current.Error = ex;
+        }
         finally
         {
             lock (_pollGate) { if (_inflight == current) _inflight = null; }
@@ -624,7 +823,7 @@ public sealed class SignalsReceiver
                     evt.Ended = false;
                 }
                 if (evt.Ended)
-                    foreach (var localId in sessions) _index.Remove(localId);
+                    foreach (var localId in sessions) Forget(localId);
             }
             List<SignalHandler> handlers;
             lock (_gate)
@@ -713,7 +912,7 @@ public sealed class SignalsReceiver
             {
                 if (item is not Dictionary<string, object?> stream || Str(stream, "stream_id") == "") continue;
                 var delivery = stream.GetValueOrDefault("delivery") as Dictionary<string, object?>;
-                if (Str(delivery, "method") == PollMethod) return stream;
+                if (Str(delivery, "method") == PollMethod) return WithRequestedEvents(stream, endpoint);
             }
         }
         else if (status != 404)
@@ -737,6 +936,153 @@ public sealed class SignalsReceiver
             throw new WsFedException("ssf", "creating a stream at " + endpoint + " answered " + status + ": " + text);
         }
         return created;
+    }
+
+    /// <summary>
+    /// A stream found rather than created can predate an event type this
+    /// receiver asks for now. PATCH merges the missing types in. A transmitter
+    /// that refuses leaves the stream as it was; the receiver still starts.
+    /// </summary>
+    Dictionary<string, object?> WithRequestedEvents(Dictionary<string, object?> found, string endpoint)
+    {
+        var requested = EventNames(found.GetValueOrDefault("events_requested"))
+            ?? EventNames(found.GetValueOrDefault("events_delivered"));
+        if (requested == null) return found;
+        var missing = _eventsRequested.Where(item => !requested.Contains(item)).ToList();
+        if (missing.Count == 0) return found;
+        var streamId = Str(found, "stream_id");
+        var body = new Dictionary<string, object?>
+        {
+            ["stream_id"] = streamId,
+            ["events_requested"] = requested.Concat(missing).ToList(),
+        };
+        try
+        {
+            var (status, parsed) = Call("PATCH", endpoint, body);
+            if (status == 200 && parsed is Dictionary<string, object?> next && Str(next, "stream_id") == streamId)
+            {
+                if (!next.ContainsKey("delivery") && found.GetValueOrDefault("delivery") != null)
+                    next["delivery"] = found["delivery"];
+                return next;
+            }
+            var text = JsonSerializer.Serialize(parsed);
+            if (text.Length > 300) text = text[..300];
+            _log.Error("ssf: adding " + string.Join(", ", missing) + " to stream " + streamId + " answered " + status + ": " + text);
+        }
+        catch (Exception ex)
+        {
+            _log.Error("ssf: adding " + string.Join(", ", missing) + " to stream " + streamId + " failed: " + ex.Message);
+        }
+        return found;
+    }
+
+    void Forget(string localId)
+    {
+        var session = _index.Take(localId);
+        if (session == null) return;
+        var others = session.Person != "" ? _index.ByPerson(session.Person)
+            : session.Email != "" ? _index.ByEmail(session.Email)
+            : new List<string>();
+        if (others.Count == 0) SubjectCall(false, session);
+    }
+
+    void SubjectCall(bool add, Session session)
+    {
+        if (!_addSubjects || !_running) return;
+        string issuer;
+        lock (_gate) issuer = Str(_config, "issuer");
+        Dictionary<string, object?>? subject = null;
+        if (session.Person != "" && issuer != "")
+            subject = new Dictionary<string, object?> { ["format"] = "iss_sub", ["iss"] = issuer, ["sub"] = session.Person };
+        else if (session.Email != "")
+            subject = new Dictionary<string, object?> { ["format"] = "email", ["email"] = session.Email };
+        if (subject == null) return;
+        SendSubject(add, subject);
+    }
+
+    void SendSubject(bool add, Dictionary<string, object?> subject)
+    {
+        var name = add ? "add_subject_endpoint" : "remove_subject_endpoint";
+        string endpoint;
+        string streamId;
+        lock (_gate)
+        {
+            endpoint = Str(_config, name);
+            streamId = Str(_stream, "stream_id");
+        }
+        if (endpoint == "" || endpoint == "null" || streamId == "" || streamId == "null") return;
+        var body = new Dictionary<string, object?> { ["stream_id"] = streamId, ["subject"] = subject };
+        if (add) body["verified"] = true;
+        var what = add ? "adding" : "removing";
+        var fmt = subject.GetValueOrDefault("format") as string ?? "";
+        try
+        {
+            var (status, parsed) = Call("POST", endpoint, body);
+            var text = JsonSerializer.Serialize(parsed);
+            if (text.Length > 300) text = text[..300];
+            var line = "ssf: " + what + " a subject (" + fmt + ") on stream " + streamId + " answered " + status + ": " + text;
+            if (status >= 200 && status < 300)
+            {
+                lock (_health)
+                {
+                    if (add) _subjectsAdded++;
+                    else _subjectsRemoved++;
+                }
+                return;
+            }
+            lock (_health)
+            {
+                if (status >= 400 && status < 500) _subjectsRefused++;
+                else _subjectsFailed++;
+                _subjectsLastError = line;
+            }
+            if (status == 403) _log.Warn(line);
+            else _log.Error(line);
+        }
+        catch (Exception ex)
+        {
+            var line = "ssf: " + what + " a subject (" + fmt + ") on stream " + streamId + " failed: " + ex.Message;
+            lock (_health)
+            {
+                _subjectsFailed++;
+                _subjectsLastError = line;
+            }
+            _log.Error(line);
+        }
+    }
+
+#if IYA_PEP
+    void ReportPepDown() => ReportPepStream(_pep != null ? EventStream.Down : null);
+
+    void ReportPepCurrent() => ReportPepStream(_pepStream);
+
+    void ReportPepStream(EventStream? state)
+    {
+        if (_pep == null || state == null) return;
+        try { _pep.SetEventStream(state); }
+        catch (Exception ex) { _log.Warn("ssf: the PEP was not told the stream state: " + ex.Message); }
+    }
+
+    static bool Carries(Dictionary<string, object?> stream, string name)
+    {
+        if (stream.GetValueOrDefault(name) is not List<object?> listed) return false;
+        return listed.Any(item => (item?.ToString() ?? "") == Pep.PoliciesChangedEvent);
+    }
+#else
+    // Without the embedded PEP (-p:IyaPep=true) there is no PEP to tell about the stream.
+    void ReportPepDown()
+    {
+    }
+
+    void ReportPepCurrent()
+    {
+    }
+#endif
+
+    static List<string>? EventNames(object? value)
+    {
+        if (value is not List<object?> list) return null;
+        return list.Select(item => item?.ToString() ?? "").ToList();
     }
 
     (int status, object? parsed) Call(string method, string rawUrl, object? body)

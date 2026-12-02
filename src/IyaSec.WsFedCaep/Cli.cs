@@ -9,12 +9,15 @@ public static class Cli
 {
     public const string Usage = """
 Usage:
-  wsfed-caep generate-keys --config <wsfed.json> [--cn <name>] [--days <n>] [--bits <n>] [--force]
-  wsfed-caep generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--force]
+  wsfed-caep generate-keys --config <wsfed.json> [--realm <url>] [--public-url <url>] [--cn <name>] [--days <n>] [--bits <n>] [--force]
+  wsfed-caep generate-keys --key <file> --cert <file> [--realm <url>] [--cn <name>] [--days <n>] [--bits <n>] [--force]
       A new RSA key and a self-signed certificate, written where the configuration's privateKey and
       certificate point (or to --key and --cert). Refuses to replace existing files without --force.
-      The key decrypts encrypted assertions and can authenticate the Shared Signals receiver (mutual
-      TLS); WS-Federation itself signs nothing. The common name defaults to one naming the realm.
+      The key decrypts encrypted assertions, and authenticates the Shared Signals receiver only when
+      the configuration names no ssf.clientCertificate; WS-Federation itself signs nothing. The
+      subject is CN=wsfed-caep-csharp demo RP (or --cn), OU=<realm>, and a subjectAltName URI is the
+      realm. The realm is --realm, else the configuration's moved as the demo moves it: --public-url
+      or PUBLIC_URL replaces its origin, else PORT replaces a loopback port.
 
   wsfed-caep metadata --config <wsfed.json> [--out <file>]
       This relying party's federation metadata, from the configuration (and its certificate, when it
@@ -41,8 +44,8 @@ Usage:
         {
             string key;
             string cert;
-            string commonName;
-            try { (key, cert, commonName) = KeyPaths(args); }
+            CertificateName name;
+            try { (key, cert, name) = KeyPaths(args); }
             catch (Exception ex)
             {
                 Console.Error.WriteLine(ex.Message);
@@ -74,7 +77,7 @@ Usage:
                 }
             }
             KeyPair pair;
-            try { pair = X509Keys.CreateSelfSigned(commonName, days, bits); }
+            try { pair = X509Keys.CreateSelfSigned(name, days, bits); }
             catch (Exception ex)
             {
                 Console.Error.WriteLine(ex.Message);
@@ -162,15 +165,35 @@ Usage:
         return (command, args);
     }
 
-    static (string key, string cert, string commonName) KeyPaths(Dictionary<string, string> args)
+    /// <summary>The common name <c>generate-keys</c> gives the relying party's certificate.</summary>
+    public const string DefaultCommonName = "wsfed-caep-csharp demo RP";
+
+    /// <summary>
+    /// The realm the demo serves for <paramref name="configured"/>, as the demo
+    /// moves it: <c>--public-url</c> or <c>PUBLIC_URL</c> replaces the origin,
+    /// else <c>PORT</c> replaces a loopback port.
+    /// </summary>
+    public static string RunningRealm(string configured, IReadOnlyDictionary<string, string> args)
+    {
+        var publicUrl = args.TryGetValue("public-url", out var given) && given != ""
+            ? given
+            : Environment.GetEnvironmentVariable("PUBLIC_URL") ?? "";
+        publicUrl = publicUrl.TrimEnd('/');
+        var port = int.TryParse(Environment.GetEnvironmentVariable("PORT"), out var parsed) && parsed is > 0 and < 65536 ? parsed : 0;
+        return Endpoints.For(configured, "", publicUrl, publicUrl != "", port).realm;
+    }
+
+    static (string key, string cert, CertificateName name) KeyPaths(Dictionary<string, string> args)
     {
         args.TryGetValue("config", out var configPath);
         args.TryGetValue("key", out var key);
         args.TryGetValue("cert", out var cert);
         args.TryGetValue("cn", out var commonName);
+        args.TryGetValue("realm", out var realm);
         key ??= "";
         cert ??= "";
         commonName ??= "";
+        realm ??= "";
         if (!string.IsNullOrEmpty(configPath))
         {
             var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText(configPath)) ?? new();
@@ -186,18 +209,19 @@ Usage:
             }
             if (key == "" && raw.TryGetValue("privateKey", out var keyEl)) key = At(keyEl, "privateKey");
             if (cert == "" && raw.TryGetValue("certificate", out var certEl)) cert = At(certEl, "certificate");
-            if (commonName == "" && raw.TryGetValue("realm", out var realmEl) && realmEl.ValueKind == JsonValueKind.String)
+            if (realm == "" && raw.TryGetValue("realm", out var realmEl) && realmEl.ValueKind == JsonValueKind.String)
             {
-                var realm = realmEl.GetString() ?? "";
-                if (realm != "") commonName = Clip("wsfed-caep-nodejs relying party " + realm, 64);
+                var configured = realmEl.GetString() ?? "";
+                if (configured != "") realm = RunningRealm(configured, args);
             }
         }
         if (key == "" || cert == "")
             throw new InvalidOperationException("generate-keys needs --config, or --key and --cert\n\n" + Usage);
         key = Path.GetFullPath(key);
         cert = Path.GetFullPath(cert);
-        if (commonName == "") commonName = "wsfed-caep-nodejs relying party";
-        return (key, cert, commonName);
+        if (commonName == "") commonName = DefaultCommonName;
+        var name = new CertificateName { CommonName = Clip(commonName, 64), Unit = Clip(realm, 64), Uri = realm };
+        return (key, cert, name);
     }
 
     public static string Clip(string value, int n)

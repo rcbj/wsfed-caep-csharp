@@ -85,29 +85,84 @@ public class X509Tests
         Assert.NotEqual(KeyIdAfter(one.Certificate.RawData, SkiOid), KeyIdAfter(two.Certificate.RawData, SkiOid));
     }
 
+    static string Config(DirectoryInfo dir, string realm)
+    {
+        var config = Path.Combine(dir.FullName, "wsfed.json");
+        File.WriteAllText(config, JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["realm"] = realm,
+            ["replyUrl"] = "http://localhost:3000/wsfed",
+            ["idpMetadata"] = "x",
+            ["privateKey"] = "k.pem",
+            ["certificate"] = "c.pem",
+        }));
+        return config;
+    }
+
+    static (string Cn, string Ou) Names(X509Certificate2 cert)
+    {
+        var cn = "";
+        var ou = "";
+        foreach (var rdn in cert.SubjectName.EnumerateRelativeDistinguishedNames())
+        {
+            var oid = rdn.GetSingleElementType().Value;
+            if (oid == "2.5.4.3") cn = rdn.GetSingleElementValue() ?? "";
+            if (oid == "2.5.4.11") ou = rdn.GetSingleElementValue() ?? "";
+        }
+        return (cn, ou);
+    }
+
+    static bool SanUri(X509Certificate2 cert, string uri)
+    {
+        var san = cert.Extensions["2.5.29.17"];
+        if (san == null) return false;
+        var want = new byte[] { 0x86, (byte)uri.Length }.Concat(System.Text.Encoding.ASCII.GetBytes(uri)).ToArray();
+        return san.RawData.AsSpan().IndexOf(want) >= 0;
+    }
+
+    /// <summary>
+    /// As the Rust library's generate-keys (src/cli.rs): CN=the demo RP, OU=the realm and the realm
+    /// as a subjectAltName URI, never a bare host or localhost as the name.
+    /// </summary>
     [Fact]
-    public void GenerateKeysNamesTheCertificateAfterTheRealm()
+    public void GenerateKeysNamesTheDemoRpAndTheRealm()
     {
         var dir = Directory.CreateTempSubdirectory("wsfed-x509-");
         try
         {
-            var config = Path.Combine(dir.FullName, "wsfed.json");
-            File.WriteAllText(config, JsonSerializer.Serialize(new Dictionary<string, string>
-            {
-                ["realm"] = "http://localhost:3000/",
-                ["replyUrl"] = "http://localhost:3000/wsfed",
-                ["idpMetadata"] = "x",
-                ["privateKey"] = "k.pem",
-                ["certificate"] = "c.pem",
-            }));
-            var code = Cli.Main(new[] { "generate-keys", "--config", config, "--bits", "2048" }, new StringWriter());
+            var config = Config(dir, "http://localhost:3000/");
+            var code = Cli.Main(new[] { "generate-keys", "--config", config, "--bits", "2048", "--realm", "https://rp.example/app/" }, new StringWriter());
             Assert.Equal(0, code);
             var cert = X509Certificate2.CreateFromPem(File.ReadAllText(Path.Combine(dir.FullName, "c.pem")));
-            const string want = "CN=wsfed-caep-nodejs relying party http://localhost:3000/";
-            var cn = cert.GetNameInfo(X509NameType.SimpleName, false);
-            Assert.Equal("wsfed-caep-nodejs relying party http://localhost:3000/", cn);
-            Assert.Equal(want, cert.Subject);
+            Assert.Equal(("wsfed-caep-csharp demo RP", "https://rp.example/app/"), Names(cert));
+            Assert.True(SanUri(cert, "https://rp.example/app/"));
+            AssertSelfSigned(cert);
         }
         finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void GenerateKeysMovesTheConfiguredRealmToThePublicUrl()
+    {
+        var dir = Directory.CreateTempSubdirectory("wsfed-x509-");
+        try
+        {
+            var config = Config(dir, "http://localhost:3000/");
+            var code = Cli.Main(new[] { "generate-keys", "--config", config, "--bits", "2048", "--public-url", "https://demo.example:8443", "--cn", "my RP" }, new StringWriter());
+            Assert.Equal(0, code);
+            var cert = X509Certificate2.CreateFromPem(File.ReadAllText(Path.Combine(dir.FullName, "c.pem")));
+            Assert.Equal(("my RP", "https://demo.example:8443/"), Names(cert));
+            Assert.True(SanUri(cert, "https://demo.example:8443/"));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void ANameThatIsNotAUriGetsNoSubjectAltName()
+    {
+        var pair = X509Keys.CreateSelfSigned(new CertificateName { CommonName = "rp", Unit = "my realm" }, 30, 2048);
+        Assert.Null(pair.Certificate.Extensions["2.5.29.17"]);
+        Assert.Equal(("rp", "my realm"), Names(pair.Certificate));
+        AssertSelfSigned(pair.Certificate);
     }
 }

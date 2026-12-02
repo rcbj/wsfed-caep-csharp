@@ -40,7 +40,7 @@ sealed class TokenContext
     public RSA? DecryptionKey { get; set; }
     public int ClockSkewMs { get; set; }
     public bool WantAssertionsEncrypted { get; set; }
-    public MemoryReplayCache? Replay { get; set; }
+    public IReplayCache? Replay { get; set; }
     public DateTimeOffset Now { get; set; }
 }
 
@@ -235,7 +235,7 @@ static class Token
         var keep = confirmedUntil.Value.ToUnixTimeMilliseconds();
         if (notOnOrAfter != null && notOnOrAfter.Value.ToUnixTimeMilliseconds() > keep) keep = notOnOrAfter.Value.ToUnixTimeMilliseconds();
         keep += skew;
-        var replay = ctx.Replay ?? new MemoryReplayCache();
+        IReplayCache replay = ctx.Replay ?? new MemoryReplayCache();
         var replayId = ctx.IdPEntityId + " " + assertionId;
         bool recorded;
         try { recorded = replay.CheckAndRecord(replayId, DateTimeOffset.FromUnixTimeMilliseconds(keep)); }
