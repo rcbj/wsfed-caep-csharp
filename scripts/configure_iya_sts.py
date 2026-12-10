@@ -114,7 +114,7 @@ def usage() -> str:
                   their paths (default: unset; $PUBLIC_URL). Without it, a loopback realm and
                   reply URL follow the running demo's PORT, then $PORT. Any other host is left
                   as written.
-  --test-user     The test user to create (default: wsfed-demo-user). Its password is
+  --test-user     The test user to create (default: wsfed-caep-csharp-demo-user). Its password is
                   $WSFED_DEMO_USER_PASSWORD, or one is generated and written to
                   demo/generated/<name>.password (mode 0600); only that path is printed.
   --no-test-user  Do not create a test user.
@@ -190,7 +190,7 @@ def parse_args(argv: list[str], env: dict | None = None) -> dict:
         "idp": (env.get("IYA_STS_URL") or "https://localhost:8081").rstrip("/"),
         "public_url": (env.get("PUBLIC_URL") or "http://localhost:3000").rstrip("/"),
         "public_url_given": bool(env.get("PUBLIC_URL")),
-        "test_user": "wsfed-demo-user",
+        "test_user": "wsfed-caep-csharp-demo-user",
         "pep": None,
         "pep_name": PEP_NAME,
         "dry_run": False,

@@ -39,7 +39,7 @@ embedded-PEP support. The install script runs on the host with --pep central
 and writes the pep section. A copy, demo/wsfed.pep-local.json, says local and
 is baked in before the image is built again. The demo runs central first.
 GET /orders/42 must be 200 and POST /orders/42 403, and GET /attribute-protected
-200. A second user, wsfed-demo-user-denied, has attr1=not-abc123 and must be
+200. A second user, wsfed-caep-csharp-demo-user-denied, has attr1=not-abc123 and must be
 403 on that page and 200 on GET /orders/42. After the two Shared Signals events
 the demo runs again with WSFED_CONFIG=/app/demo/wsfed.pep-local.json, the same
 checks, then the application's own policy is rewritten to deny read. Within
@@ -89,7 +89,7 @@ PROFILE = {
     "configure": ["python3", "scripts/configure_iya_sts.py"],
     "config_file": "demo/wsfed.json",
     "password_env": "WSFED_DEMO_USER_PASSWORD",
-    "test_user": "wsfed-demo-user",
+    "test_user": "wsfed-caep-csharp-demo-user",
 }
 
 
