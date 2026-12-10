@@ -21,7 +21,7 @@ namespace IyaSec.WsFed.Tests;
 /// </summary>
 public class DemoFlowTests
 {
-    const string AllowedUser = "wsfed-demo-user";
+    const string AllowedUser = "wsfed-caep-csharp-demo-user";
     const string DeniedUser = "wsfed-demo-denied";
     static readonly string Verification = Events.Catalog["verification"];
 
