@@ -50,3 +50,7 @@ The install script never prints a generated test-user password: it writes it to 
 ## Demo
 
 `PORT` defaults to 3000. Loopback realm and reply URLs follow the running port. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `200` and `ok`. `GET /live-status` is described above. The page links to `/login`, which redirects with `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`. The reply URL handles the POST and sign-out cleanup. `POST /logout` signs out. `App.Handle` looks handlers up in a table keyed by `METHOD /path` (`* /path` for any method), not an if-chain on the request (CodeQL cs/user-controlled-bypass). Responses never carry an exception message: the demo logs it and says the reason is in its log. Demo JSON uses `file:` placeholders. Do not commit `demo/generated`.
+
+## Notes another agent kept about this repository
+
+On rcbj's workstation the Grok agent records what it learns about this repository outside the repository: topic files under `~/.grok/memory-v2/` (the iya-sts and id-proto-debugger workspaces hold most of the library and iya-pep notes) and the full text of its sessions in `~/.grok/sessions/session_search.sqlite` (table `session_docs`). Before deciding something was never recorded, search them: `grep -ril TERM ~/.grok/memory-v2/workspaces/*/topics ~/.grok/memory-v2/global/topics`. They may be out of date; check what they say against this repository.
