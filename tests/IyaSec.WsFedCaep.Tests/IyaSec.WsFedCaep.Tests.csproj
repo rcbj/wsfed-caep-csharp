@@ -22,4 +22,8 @@ SPDX-License-Identifier: MIT
   <ItemGroup>
     <None Include="resources\*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <Content Include="vectors\**\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
