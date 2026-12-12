@@ -22,12 +22,7 @@ public sealed class SamlSignedXml : SignedXml
 
 public static class XmlSignature
 {
-    static readonly Dictionary<string, bool> SignatureAlgs = new(StringComparer.Ordinal)
-    {
-        [Names.RsaSha256] = true,
-        ["http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"] = true,
-        ["http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"] = true,
-    };
+    static XmlSignature() => SignedInfoDescription.Register();
 
     static readonly Dictionary<string, bool> DigestAlgs = new(StringComparer.Ordinal)
     {
@@ -85,10 +80,11 @@ public static class XmlSignature
             throw new WsFedException("signature", what + "'s signature uses the canonicalization " + shown + ", which is refused");
         }
         var sigAlg = AlgorithmOf(signedInfo, "SignatureMethod");
-        if (!SignatureAlgs.ContainsKey(sigAlg))
+        var method = SignatureAlgorithms.XmlMethodOf(sigAlg);
+        if (method == null)
         {
             var shown = sigAlg == "" ? "(none)" : sigAlg;
-            throw new WsFedException("signature", what + "'s signature uses " + shown + ", which is refused (SHA-1 and non-RSA algorithms are not accepted)");
+            throw new WsFedException("signature", what + "'s signature uses " + shown + ", which is refused (accepted: " + string.Join(", ", SignatureAlgorithms.Xml.Select(m => m.Name)) + "; SHA-1 is not accepted)");
         }
         var refs = XmlDoc.Children(signedInfo, Names.Ds, "Reference");
         if (refs.Count != 1)
@@ -126,7 +122,7 @@ public static class XmlSignature
         var verified = false;
         foreach (var cert in certs)
         {
-            if (checker.CheckSignature(cert, true))
+            if (Checks(checker, method, cert))
             {
                 verified = true;
                 break;
@@ -135,6 +131,31 @@ public static class XmlSignature
         if (!verified)
             throw new WsFedException("signature", what + "'s signature does not verify against the identity provider's certificate: the signature does not verify");
         return CanonicalWithoutSignature(el);
+    }
+
+    /// <summary>
+    /// SignedXml checks the reference digests and then the SignatureValue. RSA goes through its own
+    /// RSA support (with this library's key-size floor); ECDSA, ML-DSA and SLH-DSA go through
+    /// <see cref="SignedInfoDescription"/>, which hands the canonical SignedInfo octets to
+    /// <see cref="SignatureAlgorithms.VerifyXml"/> with the configured certificate.
+    /// </summary>
+    static bool Checks(SignedXml checker, SignatureAlgorithms.XmlMethod method, X509Certificate2 cert)
+    {
+        try
+        {
+            if (method.Kind == "RSA")
+            {
+                using var rsa = cert.GetRSAPublicKey();
+                if (rsa == null || rsa.KeySize < SignatureAlgorithms.MinRsaBits) return false;
+                return checker.CheckSignature(rsa);
+            }
+            using var key = new CertificateKey(cert, method.Uri);
+            return checker.CheckSignature(key);
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
     }
 
     static string CanonicalWithoutSignature(XmlElement el)
@@ -148,5 +169,77 @@ public static class XmlSignature
         using var stream = (Stream)transform.GetOutput()!;
         using var reader = new StreamReader(stream, Encoding.UTF8);
         return reader.ReadToEnd();
+    }
+}
+
+/// <summary>The configured certificate and the SignatureMethod, as the key SignedXml hands to <see cref="SignedInfoDescription"/>.</summary>
+public sealed class CertificateKey : AsymmetricAlgorithm
+{
+    public CertificateKey(X509Certificate2 certificate, string method)
+    {
+        Certificate = certificate;
+        Method = method;
+    }
+
+    public X509Certificate2 Certificate { get; }
+    public string Method { get; }
+}
+
+/// <summary>
+/// The SignatureDescription for the XML Signature methods .NET does not implement (ECDSA with raw
+/// r || s, ML-DSA, SLH-DSA). Its digest passes the canonical SignedInfo octets through unchanged,
+/// because ML-DSA and SLH-DSA sign the octets themselves (pure, empty context) and ECDSA hashes them
+/// in <see cref="SignatureAlgorithms.VerifyXml"/>. Registered with CryptoConfig for those URIs only.
+/// </summary>
+public sealed class SignedInfoDescription : SignatureDescription
+{
+    static int registered;
+
+    public SignedInfoDescription()
+    {
+        // SignedXml refuses a key whose type is not KeyAlgorithm's.
+        KeyAlgorithm = typeof(CertificateKey).AssemblyQualifiedName;
+        DigestAlgorithm = typeof(PassThrough).AssemblyQualifiedName;
+        DeformatterAlgorithm = typeof(Deformatter).AssemblyQualifiedName;
+    }
+
+    public static void Register()
+    {
+        if (Interlocked.Exchange(ref registered, 1) == 1) return;
+        var uris = SignatureAlgorithms.Xml.Where(method => method.Kind != "RSA").Select(method => method.Uri).ToArray();
+        CryptoConfig.AddAlgorithm(typeof(SignedInfoDescription), uris);
+    }
+
+    public override HashAlgorithm CreateDigest() => new PassThrough();
+
+    public override AsymmetricSignatureDeformatter CreateDeformatter(AsymmetricAlgorithm key) => new Deformatter(key);
+
+    public override AsymmetricSignatureFormatter CreateFormatter(AsymmetricAlgorithm key) =>
+        throw new CryptographicException("this library verifies these XML signatures and does not make them");
+
+    sealed class PassThrough : HashAlgorithm
+    {
+        MemoryStream buffer = new();
+
+        public override void Initialize() => buffer = new MemoryStream();
+
+        protected override void HashCore(byte[] array, int ibStart, int cbSize) => buffer.Write(array, ibStart, cbSize);
+
+        protected override byte[] HashFinal() => buffer.ToArray();
+    }
+
+    sealed class Deformatter : AsymmetricSignatureDeformatter
+    {
+        CertificateKey? key;
+
+        public Deformatter(AsymmetricAlgorithm key) => SetKey(key);
+
+        public override void SetKey(AsymmetricAlgorithm key) =>
+            this.key = key as CertificateKey ?? throw new CryptographicException("the key is not a configured certificate");
+
+        public override void SetHashAlgorithm(string strName) { }
+
+        public override bool VerifySignature(byte[] rgbHash, byte[] rgbSignature) =>
+            key != null && SignatureAlgorithms.VerifyXml(key.Method, key.Certificate, rgbHash, rgbSignature);
     }
 }
