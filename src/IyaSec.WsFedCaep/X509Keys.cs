@@ -12,6 +12,7 @@ public sealed class KeyPair
     public string PrivateKeyPem { get; init; } = "";
     public string CertificatePem { get; init; } = "";
     public X509Certificate2 Certificate { get; init; } = null!;
+    /// <summary>The key when it is RSA; null for an EC or ML-KEM key (read <see cref="PrivateKeyPem"/>).</summary>
     public RSA PrivateKey { get; init; } = null!;
 }
 
@@ -25,6 +26,75 @@ public sealed class CertificateName
 
 public static class X509Keys
 {
+    /// <summary>The key types <c>wsfed-caep generate-keys --key-type</c> makes: each decrypts an assertion.</summary>
+    public static readonly IReadOnlyList<string> KeyTypes = new[] { "rsa", "ec-p256", "ec-p384", "ec-p521", "ml-kem-512", "ml-kem-768", "ml-kem-1024" };
+
+    /// <summary>
+    /// A decryption key of <paramref name="keyType"/> (one of <see cref="KeyTypes"/>) and a certificate
+    /// for it. <c>rsa</c> is <see cref="CreateSelfSigned(CertificateName, int, int)"/>; an EC key signs
+    /// its own certificate (ECDSA with the curve's hash); an ML-KEM key cannot sign, so its certificate
+    /// is signed by a one-time P-256 key that is then discarded: the certificate only carries the
+    /// public key to the identity provider, which encrypts to its SubjectPublicKeyInfo.
+    /// </summary>
+    public static KeyPair CreateSelfSigned(CertificateName name, int days, string keyType, int bits = 0)
+    {
+        if (!KeyTypes.Contains(keyType)) throw new WsFedException("config", "the key type must be one of " + string.Join(", ", KeyTypes) + ", not " + keyType);
+        if (keyType == "rsa") return CreateSelfSigned(name, days, bits);
+        if (days <= 0) days = 1095;
+        XmlDecryptionKey key;
+        Org.BouncyCastle.Crypto.AsymmetricKeyParameter signer;
+        string signature;
+        if (keyType.StartsWith("ec-", StringComparison.Ordinal))
+        {
+            var curve = keyType switch { "ec-p384" => ECCurve.NamedCurves.nistP384, "ec-p521" => ECCurve.NamedCurves.nistP521, _ => ECCurve.NamedCurves.nistP256 };
+            using var ec = ECDsa.Create(curve);
+            key = XmlDecryptionKey.FromEc(ec);
+            signer = Org.BouncyCastle.Security.PrivateKeyFactory.CreateKey(ec.ExportPkcs8PrivateKey());
+            signature = keyType switch { "ec-p384" => "SHA384WITHECDSA", "ec-p521" => "SHA512WITHECDSA", _ => "SHA256WITHECDSA" };
+        }
+        else
+        {
+            key = XmlDecryptionKey.GenerateMlKem(keyType);
+            using var oneTime = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            signer = Org.BouncyCastle.Security.PrivateKeyFactory.CreateKey(oneTime.ExportPkcs8PrivateKey());
+            signature = "SHA256WITHECDSA";
+        }
+        var generator = new Org.BouncyCastle.X509.X509V3CertificateGenerator();
+        var serial = RandomNumberGenerator.GetBytes(16);
+        serial[0] &= 0x7F;
+        serial[15] |= 1;
+        generator.SetSerialNumber(new Org.BouncyCastle.Math.BigInteger(1, serial));
+        var oids = new List<Org.BouncyCastle.Asn1.DerObjectIdentifier> { Org.BouncyCastle.Asn1.X509.X509Name.CN };
+        var values = new List<string> { name.CommonName };
+        if (!string.IsNullOrEmpty(name.Unit))
+        {
+            oids.Add(Org.BouncyCastle.Asn1.X509.X509Name.OU);
+            values.Add(name.Unit);
+        }
+        var dn = new Org.BouncyCastle.Asn1.X509.X509Name(oids, values);
+        generator.SetSubjectDN(dn);
+        generator.SetIssuerDN(dn);
+        var notBefore = DateTime.UtcNow.AddSeconds(-60);
+        generator.SetNotBefore(notBefore);
+        generator.SetNotAfter(notBefore.AddDays(days));
+        generator.SetPublicKey(Org.BouncyCastle.Security.PublicKeyFactory.CreateKey(key.SubjectPublicKeyInfo()));
+        generator.AddExtension(Org.BouncyCastle.Asn1.X509.X509Extensions.BasicConstraints, true, new Org.BouncyCastle.Asn1.X509.BasicConstraints(false));
+        var usage = key.KeyType == "EC" ? Org.BouncyCastle.Asn1.X509.KeyUsage.DigitalSignature | Org.BouncyCastle.Asn1.X509.KeyUsage.KeyAgreement : Org.BouncyCastle.Asn1.X509.KeyUsage.KeyEncipherment;
+        generator.AddExtension(Org.BouncyCastle.Asn1.X509.X509Extensions.KeyUsage, true, new Org.BouncyCastle.Asn1.X509.KeyUsage(usage));
+        if (IsSanUri(name.Uri))
+            generator.AddExtension(Org.BouncyCastle.Asn1.X509.X509Extensions.SubjectAlternativeName, false,
+                new Org.BouncyCastle.Asn1.X509.GeneralNames(new Org.BouncyCastle.Asn1.X509.GeneralName(Org.BouncyCastle.Asn1.X509.GeneralName.UniformResourceIdentifier, name.Uri)));
+        var made = generator.Generate(new Org.BouncyCastle.Crypto.Operators.Asn1SignatureFactory(signature, signer, new Org.BouncyCastle.Security.SecureRandom()));
+        var der = made.GetEncoded();
+        return new KeyPair
+        {
+            PrivateKeyPem = key.ExportPkcs8Pem(),
+            CertificatePem = new string(PemEncoding.Write("CERTIFICATE", der)) + "\n",
+            Certificate = X509CertificateLoader.LoadCertificate(der),
+            PrivateKey = null!,
+        };
+    }
+
     public static KeyPair CreateSelfSigned(string commonName, int days = 0, int bits = 0) =>
         CreateSelfSigned(new CertificateName { CommonName = commonName }, days, bits);
 

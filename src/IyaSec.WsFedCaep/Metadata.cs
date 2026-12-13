@@ -17,14 +17,6 @@ public sealed class IdPMetadata
 
 public static class Metadata
 {
-    static readonly string[] EncryptionMethods =
-    {
-        "http://www.w3.org/2009/xmlenc11#aes256-gcm",
-        "http://www.w3.org/2009/xmlenc11#aes128-gcm",
-        "http://www.w3.org/2009/xmlenc11#rsa-oaep",
-        "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
-    };
-
     static bool IsStsRole(XmlElement el)
     {
         if (el.LocalName != "RoleDescriptor" || el.NamespaceURI != Names.Md) return false;
@@ -133,13 +125,36 @@ public static class Metadata
         };
     }
 
+    /// <summary>The metadata of an RSA certificate (the key it was written for before other key types).</summary>
     public static string Write(string realm, string replyUrl, X509Certificate2? certificate)
     {
+        using var rsa = certificate?.GetRSAPublicKey();
+        if (certificate == null || rsa == null) return Document(realm, replyUrl, null, null, false);
+        return Document(realm, replyUrl, certificate, RsaMethods, false);
+    }
+
+    static readonly string[] RsaMethods = { XmlDecryption.RsaOaep, XmlDecryption.RsaOaepMgf1p };
+
+    /// <summary>
+    /// The relying party's metadata. The certificate is published as <c>use="encryption"</c> for an
+    /// RSA or ML-KEM key, listing exactly what <see cref="XmlDecryption"/> accepts (the AES-GCM
+    /// ciphers, AES-CBC only when allowed, the key's methods). An EC key is not published: iya-sts
+    /// refuses metadata with an EC encryption key (rcbj/iya-sts#2710).
+    /// </summary>
+    public static string Write(string realm, string replyUrl, X509Certificate2? certificate, XmlDecryptionKey? key, bool allowCbc)
+    {
+        if (certificate == null || key == null || key.KeyType == "EC") return Document(realm, replyUrl, null, null, allowCbc);
+        return Document(realm, replyUrl, certificate, XmlDecryption.KeyAlgorithms(key), allowCbc);
+    }
+
+    static string Document(string realm, string replyUrl, X509Certificate2? certificate, IReadOnlyList<string>? keyMethods, bool allowCbc)
+    {
         var key = "";
-        if (certificate != null)
+        if (certificate != null && keyMethods != null)
         {
             var methods = new StringBuilder();
-            foreach (var method in EncryptionMethods)
+            var all = XmlDecryption.GcmCiphers.Reverse().Concat(allowCbc ? XmlDecryption.CbcCiphers.Reverse() : Enumerable.Empty<string>()).Concat(keyMethods);
+            foreach (var method in all)
                 methods.Append("\n      <md:EncryptionMethod Algorithm=\"").Append(method).Append("\"/>");
             key = "    <md:KeyDescriptor use=\"encryption\">\n" +
                   "      <ds:KeyInfo><ds:X509Data><ds:X509Certificate>" + XmlDoc.PemBody(certificate.ExportCertificatePem()) + "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>" +
