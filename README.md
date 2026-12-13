@@ -42,6 +42,8 @@ The generated certificate is `CN=wsfed-caep-csharp demo RP` (or `--cn`), `OU=` t
 
 ## Signature algorithms
 
+### Verified
+
 Every signature an iya-sts identity provider can put on what this library receives is verified by `SignatureAlgorithms.cs`: JWS on Security Event Tokens (`SignatureAlgorithms.Jws`) and XML Signature on the WS-Federation token, a SAML 2.0 assertion (`SignatureAlgorithms.Xml`). The verifier takes the algorithm from these lists and the key, never from the token alone (RFC 8725). Nothing else is accepted.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -90,6 +92,33 @@ Every signature an iya-sts identity provider can put on what this library receiv
 - **iya-sts ECDSA tokens ([rcbj/iya-sts#2692](https://github.com/rcbj/iya-sts/issues/2692)):** until that defect is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested, and in WS-Federation it is always nested in the RSTR: iya-sts omits the exclusive-c14n transform, so the assertion is canonicalized inclusively with the RSTR's namespace declarations. Use an RSA or post-quantum signing key for the WS-Federation realm until then. This library follows XML Signature and does not work around it.
 - **Runtime:** .NET 10 (`net10.0`). RSA and ECDSA on the NIST curves use .NET's own `System.Security.Cryptography`; Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography) 2.7.0 (MIT), because .NET 10 has no EdDSA, its `MLDsa` needs OpenSSL 3.5 or a recent Windows (`MLDsa.IsSupported` is false on Ubuntu 24.04's OpenSSL 3.0 and on macOS), and its `SlhDsa` is still `[Experimental]` (SYSLIB5006). The result is the same on every operating system .NET 10 runs on. XML signatures use `System.Security.Cryptography.Xml` 10.0.15.
 - **Interop:** `tests/IyaSec.WsFedCaep.Tests/vectors` holds vectors produced by iya-sts's own signer (data only; see its README). `SignatureVectorTests` runs every one through `Jws.Verify` or `XmlSignature.VerifySigned`; `EveryListedAlgorithmHasAVectorThatVerifies` and `EveryListedXmlMethodHasAVectorThatVerifies` fail if an allowed algorithm has no passing vector.
+
+### Signed by the library
+
+WS-Federation itself signs nothing here: the sign-in redirect (`wa=wsignin1.0`, `RelyingParty`) and sign-out are plain query strings, and the relying-party metadata `Metadata.Write` writes is unsigned.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| The self-signed relying-party certificate (`X509Keys.CreateSelfSigned`, run by `generate-keys`) | `sha256WithRSAEncryption` (RSA PKCS#1 v1.5, SHA-256, OID `1.2.840.113549.1.1.11`) | the only one | a new RSA key of 2048, 3072 or 4096 bits | `--bits`, default 3072; any other size is refused |
+| TLS client authentication on the Shared Signals stream (mutual TLS) | .NET's TLS stack signs the handshake (`HttpSend`); the library does not | — | `ssf.clientKey` (PEM RSA or EC), else `privateKey` (`Config.SsfTlsClient`) | `ssf.clientCertificate` / `ssf.clientKey` |
+
+- The embedded PEP (a `pep` section) signs its own RFC 7523 assertion and DPoP proofs in the optional `IyaSec.IyaPep` package, not here: `ES256` for its P-256 key, `RS256` for an RSA key of 2048 bits or more, from `pep.assertionKey`. `EmbeddedPep` refuses a PEP key that is `privateKey`.
+
+## Encryption algorithms
+
+The library decrypts; it never encrypts. Decryption is `XmlEncryption.DecryptElement` (`Encryption.cs`) with the relying party's `privateKey`, an RSA key in PEM (PKCS#8 or PKCS#1, `Config.LoadPrivateKey`) matching `certificate`; the library sets no minimum size on it (`generate-keys` makes 2048, 3072 or 4096 bits).
+
+| What | Key management (key transport) | Content encryption | Refused | Config |
+|---|---|---|---|---|
+| `saml:EncryptedAssertion`, or a bare `xenc:EncryptedData`, as the RSTR's token (`Token`) | `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p` (DigestMethod SHA-1 only, the default when absent); `http://www.w3.org/2009/xmlenc11#rsa-oaep` with DigestMethod `http://www.w3.org/2000/09/xmldsig#sha1`, `http://www.w3.org/2001/04/xmlenc#sha256`, `http://www.w3.org/2001/04/xmldsig-more#sha384` or `http://www.w3.org/2001/04/xmlenc#sha512` and MGF `http://www.w3.org/2009/xmlenc11#mgf1sha1`/`mgf1sha256`/`mgf1sha384`/`mgf1sha512` (MGF1 with SHA-1 when absent). The OAEP digest and the MGF1 hash must be the same (.NET's `RSAEncryptionPadding.OaepSHA*`); no `OAEPparams` label. The first `xenc:EncryptedKey` inside the element is used | `http://www.w3.org/2009/xmlenc11#aes128-gcm`, `#aes192-gcm`, `#aes256-gcm` (96-bit IV, 128-bit tag, `AesGcm`); `http://www.w3.org/2001/04/xmlenc#aes128-cbc`, `#aes192-cbc`, `#aes256-cbc` (decrypted with strict PKCS#7 padding) | RSA PKCS#1 v1.5 key transport (`xmlenc#rsa-1_5`), key agreement (ECDH-ES, DH) and AES key wrap (`kw-aes*`), any other content algorithm (3DES included), an OAEP digest that differs from its MGF1 hash, a content key of the wrong length | `privateKey` and `certificate`; `wantAssertionsEncrypted` (default `false`) refuses an unencrypted assertion. Without `privateKey`, an encrypted token is refused |
+| `saml:EncryptedID` in the assertion's Subject | as above | as above | as above | as above |
+| `saml:EncryptedAttribute` in an AttributeStatement | as above | as above | as above | as above |
+
+- **Published encryption key.** `Metadata.Write` (the `metadata` command) puts `certificate` in a `KeyDescriptor use="encryption"` with `EncryptionMethod`s `http://www.w3.org/2009/xmlenc11#aes256-gcm`, `#aes128-gcm`, `http://www.w3.org/2009/xmlenc11#rsa-oaep` and `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p`. AES-192-GCM and AES-CBC are accepted on receipt but not advertised.
+- **AES-CBC** is accepted because XML Encryption 1.1 still allows it; it has no integrity of its own. The decrypted assertion must still carry a valid XML Signature from the identity provider before it is used.
+- No JWE is sent or accepted. TLS is .NET's (`HttpSend`).
+
+**Other cryptography:** the sign-in request id is 20 bytes from `RandomNumberGenerator` (`RelyingParty`); assertion ids are remembered until they expire (`Replay`, no hashing); a SHA-1 subject key identifier in the generated certificate (`X509Keys`, an identifier, not a signature); a SHA-256 of the TLS settings as the key of the cached HTTP clients (`HttpSend`, not a secret).
 
 ## Thread safety
 
