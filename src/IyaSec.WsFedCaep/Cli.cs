@@ -9,10 +9,13 @@ public static class Cli
 {
     public const string Usage = """
 Usage:
-  wsfed-caep generate-keys --config <wsfed.json> [--realm <url>] [--public-url <url>] [--cn <name>] [--days <n>] [--bits <n>] [--force]
-  wsfed-caep generate-keys --key <file> --cert <file> [--realm <url>] [--cn <name>] [--days <n>] [--bits <n>] [--force]
-      A new RSA key and a self-signed certificate, written where the configuration's privateKey and
+  wsfed-caep generate-keys --config <wsfed.json> [--key-type <type>] [--realm <url>] [--public-url <url>] [--cn <name>] [--days <n>] [--bits <n>] [--force]
+  wsfed-caep generate-keys --key <file> --cert <file> [--key-type <type>] [--realm <url>] [--cn <name>] [--days <n>] [--bits <n>] [--force]
+      A new key and a certificate for it, written where the configuration's privateKey and
       certificate point (or to --key and --cert). Refuses to replace existing files without --force.
+      --key-type: rsa (default; --bits 2048, 3072 or 4096), ec-p256, ec-p384, ec-p521 (ECDH-ES),
+      ml-kem-512, ml-kem-768, ml-kem-1024 (the certificate is signed by a one-time key, because an
+      ML-KEM key cannot sign; an ML-KEM key cannot be the Shared Signals TLS client key).
       The key decrypts encrypted assertions, and authenticates the Shared Signals receiver only when
       the configuration names no ssf.clientCertificate; WS-Federation itself signs nothing. The
       subject is CN=wsfed-caep-csharp demo RP (or --cn), OU=<realm>, and a subjectAltName URI is the
@@ -76,8 +79,14 @@ Usage:
                     return 1;
                 }
             }
+            var keyType = args.TryGetValue("key-type", out var typeText) ? typeText : "rsa";
+            if (!X509Keys.KeyTypes.Contains(keyType))
+            {
+                Console.Error.WriteLine("--key-type must be one of " + string.Join(", ", X509Keys.KeyTypes));
+                return 1;
+            }
             KeyPair pair;
-            try { pair = X509Keys.CreateSelfSigned(name, days, bits); }
+            try { pair = X509Keys.CreateSelfSigned(name, days, keyType, bits); }
             catch (Exception ex)
             {
                 Console.Error.WriteLine(ex.Message);
