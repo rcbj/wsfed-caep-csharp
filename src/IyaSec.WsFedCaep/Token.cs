@@ -37,7 +37,8 @@ sealed class TokenContext
     public string ReplyUrl { get; set; } = "";
     public string IdPEntityId { get; set; } = "";
     public List<X509Certificate2> IdPCertificates { get; set; } = new();
-    public RSA? DecryptionKey { get; set; }
+    public XmlDecryptionKey? DecryptionKey { get; set; }
+    public bool AllowCbc { get; set; }
     public int ClockSkewMs { get; set; }
     public bool WantAssertionsEncrypted { get; set; }
     public IReplayCache? Replay { get; set; }
@@ -97,7 +98,7 @@ static class Token
             if (ctx.DecryptionKey == null)
                 throw new WsFedException("decryption", "the assertion is encrypted, and this relying party has no privateKey to decrypt it with");
             encrypted = true;
-            var plain = XmlEncryption.DecryptElement(token, ctx.DecryptionKey);
+            var plain = XmlDecryption.DecryptElement(token, ctx.DecryptionKey, ctx.AllowCbc);
             var decrypted = XmlDoc.Parse(plain, "the decrypted assertion");
             XmlDoc.AssertUniqueIds(decrypted.DocumentElement!);
             assertion = decrypted.DocumentElement!;
@@ -132,7 +133,7 @@ static class Token
         {
             if (ctx.DecryptionKey == null)
                 throw new WsFedException("decryption", "the NameID is encrypted, and this relying party has no privateKey to decrypt it with");
-            var plain = XmlEncryption.DecryptElement(encryptedId, ctx.DecryptionKey);
+            var plain = XmlDecryption.DecryptElement(encryptedId, ctx.DecryptionKey, ctx.AllowCbc);
             nameId = XmlDoc.Parse(plain, "the decrypted NameID").DocumentElement;
             if (nameId == null || !Is(nameId, Names.Saml, "NameID"))
                 throw new WsFedException("validation", "the EncryptedID does not hold a NameID");
@@ -211,7 +212,7 @@ static class Token
             {
                 if (ctx.DecryptionKey == null)
                     throw new WsFedException("decryption", "an attribute is encrypted, and this relying party has no privateKey to decrypt it with");
-                var plain = XmlEncryption.DecryptElement(encryptedAttr, ctx.DecryptionKey);
+                var plain = XmlDecryption.DecryptElement(encryptedAttr, ctx.DecryptionKey, ctx.AllowCbc);
                 var element = XmlDoc.Parse(plain, "the decrypted attribute").DocumentElement!;
                 if (!Is(element, Names.Saml, "Attribute"))
                     throw new WsFedException("validation", "an EncryptedAttribute does not hold an Attribute");

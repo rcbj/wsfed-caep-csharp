@@ -177,7 +177,7 @@ public sealed class RelyingParty
 
     IdPMetadata Loaded() => Idp ?? throw new WsFedException("metadata", "the identity provider's metadata has not been loaded");
 
-    public string MetadataXml() => Metadata.Write(Config.Realm, Config.ReplyUrl, Config.Certificate);
+    public string MetadataXml() => Metadata.Write(Config.Realm, Config.ReplyUrl, Config.Certificate, Config.DecryptionKey, Config.AllowCbcEncryption);
 
     public LoginRequest Login(LoginOptions? opts)
     {
@@ -269,7 +269,8 @@ public sealed class RelyingParty
             ReplyUrl = Config.ReplyUrl,
             IdPEntityId = idp.EntityId,
             IdPCertificates = idp.SigningCertificates,
-            DecryptionKey = Config.PrivateKey,
+            DecryptionKey = Config.DecryptionKey,
+            AllowCbc = Config.AllowCbcEncryption,
             ClockSkewMs = Config.ClockSkewMs,
             WantAssertionsEncrypted = Config.WantAssertionsEncrypted,
             Replay = _replay,

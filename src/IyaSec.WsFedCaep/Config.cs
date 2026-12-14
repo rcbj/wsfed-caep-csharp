@@ -17,7 +17,12 @@ public sealed class Resolved
     public bool RequestTokenType { get; set; }
     public bool SignalsSet { get; set; }
     public bool Signals { get; set; }
+    /// <summary>The decryption key when it is RSA; null for none, or for an EC or ML-KEM key (see <see cref="DecryptionKey"/>).</summary>
     public RSA? PrivateKey { get; set; }
+    /// <summary>The key that decrypts encrypted assertions (<c>privateKey</c>): RSA, EC P-256/384/521 or ML-KEM-512/768/1024. Null for none.</summary>
+    public XmlDecryptionKey? DecryptionKey { get; set; }
+    /// <summary>Whether AES-CBC content is accepted (<c>allowCbcEncryption</c>, default false).</summary>
+    public bool AllowCbcEncryption { get; set; }
     /// <summary>The private key PEM, kept so a PEP key can be compared with <c>SigningKey.PemThumbprint</c>.</summary>
     public string PrivateKeyPem { get; set; } = "";
     public X509Certificate2? Certificate { get; set; }
@@ -41,9 +46,10 @@ public sealed class Resolved
     public (string Certificate, string Key)? SsfTlsClient()
     {
         if (SsfClientCertificate != "" && SsfClientKey != "") return (SsfClientCertificate, SsfClientKey);
-        if (Certificate == null || PrivateKey == null) return null;
+        // An ML-KEM key cannot authenticate TLS.
+        if (Certificate == null || DecryptionKey == null || DecryptionKey.KeyType == "ML-KEM") return null;
         var cert = new string(PemEncoding.Write("CERTIFICATE", Certificate.RawData)) + "\n";
-        var key = PrivateKeyPem != "" ? PrivateKeyPem : new string(PemEncoding.Write("PRIVATE KEY", PrivateKey.ExportPkcs8PrivateKey())) + "\n";
+        var key = PrivateKeyPem != "" ? PrivateKeyPem : DecryptionKey.ExportPkcs8Pem();
         return (cert, key);
     }
 }
@@ -81,6 +87,7 @@ public static class WsfedConfig
         var want = Flag(config, "wantAssertionsEncrypted", false, "wantAssertionsEncrypted");
         var allow = Flag(config, "allowUnsolicited", false, "allowUnsolicited");
         var requestType = Flag(config, "requestTokenType", true, "requestTokenType");
+        var allowCbc = Flag(config, "allowCbcEncryption", false, "allowCbcEncryption");
         var resolved = new Resolved
         {
             Realm = realm,
@@ -90,6 +97,7 @@ public static class WsfedConfig
             WantAssertionsEncrypted = want,
             AllowUnsolicited = allow,
             RequestTokenType = requestType,
+            AllowCbcEncryption = allowCbc,
         };
         if (!signals)
         {
@@ -106,14 +114,12 @@ public static class WsfedConfig
                 throw new WsFedException("config", "the private key or certificate cannot be read: not a string");
             var keyPem = Material(keyText, baseDir, "privateKey");
             var certPem = Material(certText, baseDir, "certificate");
-            var privateKey = LoadPrivateKey(keyPem);
+            var decryptionKey = LoadDecryptionKey(keyPem);
             var certificate = LoadCert(certPem);
-            using var pub = certificate.GetRSAPublicKey() ?? throw new WsFedException("config", "the certificate is not for the private key");
-            var a = pub.ExportParameters(false);
-            var b = privateKey.ExportParameters(false);
-            if (a.Modulus == null || b.Modulus == null || a.Exponent == null || b.Exponent == null || !a.Modulus.AsSpan().SequenceEqual(b.Modulus) || !a.Exponent.AsSpan().SequenceEqual(b.Exponent))
+            if (!decryptionKey.Matches(certificate))
                 throw new WsFedException("config", "the certificate is not for the private key");
-            resolved.PrivateKey = privateKey;
+            resolved.DecryptionKey = decryptionKey;
+            resolved.PrivateKey = decryptionKey.KeyType == "RSA" ? LoadPrivateKey(keyPem) : null;
             resolved.PrivateKeyPem = keyPem;
             resolved.Certificate = certificate;
         }
@@ -234,6 +240,22 @@ public static class WsfedConfig
         }
         var full = Path.GetFullPath(path);
         return Resolve(parsed, Path.GetDirectoryName(full) ?? "");
+    }
+
+    /// <summary>
+    /// Reads <c>privateKey</c> as the key that decrypts: RSA of 2048 bits or more, EC P-256/384/521
+    /// (ECDH-ES) or ML-KEM-512/768/1024.
+    /// </summary>
+    public static XmlDecryptionKey LoadDecryptionKey(string pemText)
+    {
+        try
+        {
+            return XmlDecryptionKey.FromPem(pemText);
+        }
+        catch (Exception ex) when (ex is ArgumentException or CryptographicException)
+        {
+            throw new WsFedException("config", "the private key or certificate cannot be read: " + ex.Message, ex);
+        }
     }
 
     public static RSA LoadPrivateKey(string pemText)

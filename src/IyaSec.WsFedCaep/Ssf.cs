@@ -277,7 +277,7 @@ public sealed class ReceiverOptions
 public static class Jws
 {
     static readonly Regex B64Url = new("^[A-Za-z0-9_-]*$", RegexOptions.Compiled);
-    static readonly string[] Supported = { "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519" };
+    static IReadOnlyList<string> Supported => SignatureAlgorithms.Jws;
 
     public static (Dictionary<string, object?> header, Dictionary<string, object?> payload) Verify(string token, IReadOnlyList<Dictionary<string, object?>> keys)
     {
@@ -302,7 +302,7 @@ public static class Jws
         if (header.ContainsKey("crit"))
             throw new WsFedException("signature", "the SET's header has a crit member this receiver does not understand");
         var kid = header.GetValueOrDefault("kid") as string ?? "";
-        var kty = alg.StartsWith('E') && alg != "EdDSA" && alg != "Ed25519" ? "EC" : alg is "EdDSA" or "Ed25519" ? "OKP" : "RSA";
+        var kty = SignatureAlgorithms.JwsKeyType(alg)!;
         var candidates = new List<Dictionary<string, object?>>();
         foreach (var key in keys)
         {
@@ -328,26 +328,9 @@ public static class Jws
         throw new WsFedException("signature", "the SET's signature does not verify against the transmitter's keys");
     }
 
-    static bool VerifyOne(Dictionary<string, object?> jwk, string alg, byte[] data, byte[] signature)
-    {
-        try
-        {
-            if (alg.StartsWith("RS") || alg.StartsWith("PS"))
-            {
-                using var rsa = RSA.Create();
-                rsa.ImportParameters(new RSAParameters
-                {
-                    Modulus = B64(jwk.GetValueOrDefault("n") as string ?? "", "key"),
-                    Exponent = B64(jwk.GetValueOrDefault("e") as string ?? "", "key"),
-                });
-                var hash = alg.EndsWith("384") ? HashAlgorithmName.SHA384 : alg.EndsWith("512") ? HashAlgorithmName.SHA512 : HashAlgorithmName.SHA256;
-                var padding = alg.StartsWith("PS") ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
-                return rsa.VerifyData(data, signature, hash, padding);
-            }
-            return false;
-        }
-        catch { return false; }
-    }
+    /// <summary>One published key against the signature, by every algorithm in <see cref="SignatureAlgorithms.Jws"/>.</summary>
+    static bool VerifyOne(Dictionary<string, object?> jwk, string alg, byte[] data, byte[] signature) =>
+        SignatureAlgorithms.VerifyJws(alg, name => jwk.GetValueOrDefault(name) as string, data, signature);
 
     static byte[] B64(string value, string what)
     {

@@ -18,7 +18,7 @@ var who = party.HandleReply(new ReplyRequest { Method = "POST", Url = "/wsfed", 
 var metadata = party.MetadataXml();
 ```
 
-JSON keys match the Node configuration: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`.
+JSON keys match the Node configuration: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowCbcEncryption`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`.
 
 `signals` omitted or `true` is on. The resolved configuration omits the key in that case (`SignalsSet` stays false). `false` is kept, does not start a receiver, and does not require transmitter metadata. Sign-in is unchanged either way: WS-Federation does not send OAuth scopes. Any other value raises a config error whose message is `signals must be true or false`.
 
@@ -39,6 +39,10 @@ The generated certificate is `CN=wsfed-caep-csharp demo RP` (or `--cn`), `OU=` t
 **The embedded PEP is optional**, as the Rust crate's `pep` feature. A plain `dotnet build` has none and refuses a `pep` section (`WsfedConfig.PepNotBuilt`). `-p:IyaPep=true` builds it in, against `IyaSec.IyaPep` packed from the `iya-pep-csharp` commit in `iya-pep.commit` (`scripts/pack_iya_pep.sh iya-pep.commit /nupkg`). The images and the released package are built with it; the package carries `IyaSec.IyaPep.dll` itself. See [docs/remote-pep.md](docs/remote-pep.md).
 
 **Plain http.** Federation metadata from a URL and every Shared Signals transmitter call (configuration, JWKS, stream, poll) use https. A plain `http://` URL is refused before any connection unless its host is loopback (`127.0.0.0/8`, `::1`, `localhost`), because metadata carries the signing keys and Shared Signals carry SETs and the bearer token. Redirects are not followed. A URL with userinfo is never loopback, and a URL holding whitespace or a control character is refused. The `WsFedException` keeps the fetch's code (`metadata`, `ssf`) and its message names the scheme and host only. There is no opt-out. The relying party's own realm and reply URL may stay http: they are never fetched.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## Thread safety
 

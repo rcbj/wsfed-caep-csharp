@@ -8,16 +8,16 @@ namespace IyaSec.WsFed.Tests;
 
 public class RpTests
 {
-    static RelyingParty MustRp(Dictionary<string, object?> config) => RelyingParty.Create(config, Path.GetTempPath());
+    internal static RelyingParty MustRp(Dictionary<string, object?> config) => RelyingParty.Create(config, Path.GetTempPath());
 
-    static void Rejects(Action act, string code, string pattern)
+    internal static void Rejects(Action act, string code, string pattern)
     {
         var ex = Assert.Throws<WsFedException>(act);
         Assert.Equal(code, ex.Code);
         if (pattern != "") Assert.Matches(pattern, ex.Message);
     }
 
-    static Dictionary<string, object?> Cfg(Dictionary<string, object?>? extra = null, MetaOptions? meta = null)
+    internal static Dictionary<string, object?> Cfg(Dictionary<string, object?>? extra = null, MetaOptions? meta = null)
     {
         var body = new Dictionary<string, object?>
         {
@@ -38,7 +38,7 @@ public class RpTests
         a.AllowUnsolicited == b.AllowUnsolicited && a.RequestTokenType == b.RequestTokenType &&
         a.IdPCa == b.IdPCa && a.IdPEntityId == b.IdPEntityId && a.PrivateKey == null && b.PrivateKey == null;
 
-    static Login Post(RelyingParty rp, string result, string? requestId, string? wctx, IReadOnlyList<string>? ids)
+    internal static Login Post(RelyingParty rp, string result, string? requestId, string? wctx, IReadOnlyList<string>? ids)
     {
         var body = new Dictionary<string, string> { ["wa"] = "wsignin1.0", ["wresult"] = result };
         if (wctx == null && requestId != null) wctx = "id=" + requestId;
@@ -360,7 +360,10 @@ public class RpTests
     [Fact]
     public void DecryptsEncryptedAssertions()
     {
-        var rp = MustRp(Cfg());
+        var rp = MustRp(Cfg(new() { ["allowCbcEncryption"] = true }));
+        var strict = MustRp(Cfg());
+        var cbc = StubIdp.Encrypt(StubIdp.SignedAssertion().Xml, "aes-128-cbc");
+        Rejects(() => Post(strict, StubIdp.WResult(new WResultOptions { Token = cbc, TokenSet = true }), "_r", null, null), "decryption", "AES-CBC is refused unless it is allowed");
         foreach (var name in new[] { "aes-256-gcm", "aes-128-cbc" })
         {
             var made = StubIdp.SignedAssertion();
