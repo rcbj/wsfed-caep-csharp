@@ -96,6 +96,10 @@ iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. 
 
 `src/IyaSec.WsFedCaep/` library. `demo/` HTTP handler. `src/IyaSec.WsFed.Cli/` command line. `scripts/configure_iya_sts.py` registers the demo with iya-sts and writes the `idpCa` trust chain; the container `PORT` wins over the shell `PORT`, and an explicit public URL wins over both. `scripts/trust_chain.py` fetches the chain. `scripts/live_iya_sts.py` is the live sign-in. `Dockerfile` and comment-free `docker-compose.yml` use `network_mode: host`, `ENV PORT=3000`, and a health check of `http://127.0.0.1:${PORT}/healthz`.
 
+**Transaction identifiers.** In product mode iya-sts's `transactions.enforce` is `on`, and it refuses an `/admin-api` operation its index marks (`transaction: {"type":"api"}`, such as `roles/add-member` and `users/set-password`) unless the call carries an `Iya-Transaction-ID`. The install script reads `GET /admin-api` once and, before each marked call, creates a fresh identifier (`POST /admin-api/transactions` `{"operation":"<operationId>","type":"api"}`) with the same access token that makes the call, and sends it as that header; each identifier is used once and never printed. With no index, or a create iya-sts refuses (an older iya-sts answers 403 `transaction_forbidden`), the call goes without the header, which runs under `warn` or `off`. If it is then refused with `transaction_required`, the script stops and says what to do: run an iya-sts that lets a client-credentials token create an identifier (rcbj/iya-sts#2761), or set the realm's `transactions.enforce` to `warn`.
+
+**Cookie names.** The demo's session cookie is `wsfed_caep_csharp_sid` and its sign-in request cookie `wsfed_caep_csharp_pending`, names no other demo uses: browsers do not separate cookies by port, so two demos on one host under a shared name such as `sid` would overwrite each other's sign-in.
+
 ## Demo
 
 The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**Request verification event**), and **Policy enforcement** (four panes: Decisions, Cached policy, The PEP, and Control plane). [docs/remote-pep.md](docs/remote-pep.md) describes them.

@@ -20,6 +20,32 @@ public class ConfigureTests
         throw new InvalidOperationException("configure_iya_sts.py was not found");
     }
 
+    /// <summary>
+    /// The install script's Iya-Transaction-ID handling, against a stubbed HTTP layer
+    /// (scripts/test_configure_transactions.py): a marked /admin-api call carries a fresh
+    /// identifier made with the calling token, an unmarked one carries none, and with no
+    /// index or a refused create the call goes without it.
+    /// </summary>
+    [Fact]
+    public void SendsTransactionIdentifiers()
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "python3",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add(Path.Combine(RepoRoot(), "scripts", "test_configure_transactions.py"));
+        using var proc = Process.Start(psi);
+        Assert.NotNull(proc);
+        var stdout = proc.StandardOutput.ReadToEndAsync();
+        var stderr = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        Assert.True(proc.ExitCode == 0, stdout.Result + stderr);
+        Assert.Contains("OK", stdout.Result + stderr);
+    }
+
     [Fact]
     public void SignalsBehavior()
     {

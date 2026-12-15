@@ -203,7 +203,7 @@ public sealed class App
     string Pending(string value, int age)
     {
         var secure = _secure == "" ? "; Secure" : _secure;
-        return "wsfed_pending=" + value + "; Path=" + _replyPath + "; HttpOnly; SameSite=None" + secure + "; Max-Age=" + age;
+        return "wsfed_caep_csharp_pending=" + value + "; Path=" + _replyPath + "; HttpOnly; SameSite=None" + secure + "; Max-Age=" + age;
     }
 
     // One request, as the handlers below see it.
@@ -250,7 +250,7 @@ public sealed class App
         if (path == "") path = "/";
         headers.TryGetValue("cookie", out var cookieHeader);
         var jar = Cookies(cookieHeader ?? "");
-        jar.TryGetValue("sid", out var sidCookie);
+        jar.TryGetValue("wsfed_caep_csharp_sid", out var sidCookie);
         var sid = Unsign(_secret, sidCookie ?? "");
         method = method.ToUpperInvariant();
         var req = new Req(method, target, jar, sid, body);
@@ -298,13 +298,13 @@ public sealed class App
         return (200, new List<HeaderField>
         {
             new("content-type", "image/gif"),
-            new("set-cookie", "sid=; Path=/; HttpOnly; Max-Age=0" + _secure),
+            new("set-cookie", "wsfed_caep_csharp_sid=; Path=/; HttpOnly; Max-Age=0" + _secure),
         }, Gif);
     }
 
     (int, List<HeaderField>, byte[]) Reply(Req req)
     {
-        req.Jar.TryGetValue("wsfed_pending", out var pendingCookie);
+        req.Jar.TryGetValue("wsfed_caep_csharp_pending", out var pendingCookie);
         var pending = Unsign(_secret, pendingCookie ?? "");
         IReadOnlyList<string>? ids = pending == "" ? null : new[] { pending };
         Login who;
@@ -330,7 +330,7 @@ public sealed class App
         {
             new("location", next),
             new("set-cookie", Pending("", 0)),
-            new("set-cookie", "sid=" + Sign(_secret, sessionId) + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + maxAge + _secure),
+            new("set-cookie", "wsfed_caep_csharp_sid=" + Sign(_secret, sessionId) + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + maxAge + _secure),
         }, Array.Empty<byte>());
     }
 
@@ -350,7 +350,7 @@ public sealed class App
             return (303, new List<HeaderField>
             {
                 new("location", location),
-                new("set-cookie", "sid=; Path=/; HttpOnly; Max-Age=0" + _secure),
+                new("set-cookie", "wsfed_caep_csharp_sid=; Path=/; HttpOnly; Max-Age=0" + _secure),
             }, Array.Empty<byte>());
         }
         catch (Exception ex)

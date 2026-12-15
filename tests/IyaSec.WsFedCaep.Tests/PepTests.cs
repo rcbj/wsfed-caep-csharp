@@ -268,23 +268,23 @@ public class PepTests
         var signedOut = app.Handle("GET", "/pep-status", new Dictionary<string, string>(), Array.Empty<byte>());
         Assert.Equal(401, signedOut.status);
         Assert.Equal("sign in first", Encoding.UTF8.GetString(signedOut.body));
-        var forged = app.Handle("GET", "/pep-status", new Dictionary<string, string> { ["cookie"] = "sid=not-a-session" }, Array.Empty<byte>());
+        var forged = app.Handle("GET", "/pep-status", new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_sid=not-a-session" }, Array.Empty<byte>());
         Assert.Equal(401, forged.status);
 
         var login = app.Handle("GET", "/login", new Dictionary<string, string>(), Array.Empty<byte>());
         Assert.Equal(302, login.status);
         var location = Field(login.headers, "location");
-        var pending = Cookie(login.headers, "wsfed_pending");
+        var pending = Cookie(login.headers, "wsfed_caep_csharp_pending");
         var query = RelyingParty.FirstMap(new Uri(location).Query.TrimStart('?'));
         var made = StubIdp.SignedAssertion();
         var result = StubIdp.WResult(new WResultOptions { Token = made.Xml, TokenSet = true });
         var form = "wa=" + Uri.EscapeDataString("wsignin1.0")
             + "&wresult=" + Uri.EscapeDataString(result)
             + "&wctx=" + Uri.EscapeDataString(query["wctx"]);
-        var reply = app.Handle("POST", "/wsfed", new Dictionary<string, string> { ["cookie"] = "wsfed_pending=" + pending }, Encoding.UTF8.GetBytes(form));
+        var reply = app.Handle("POST", "/wsfed", new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_pending=" + pending }, Encoding.UTF8.GetBytes(form));
         Assert.Equal(303, reply.status);
-        var sid = Cookie(reply.headers, "sid");
-        var home = app.Handle("GET", "/", new Dictionary<string, string> { ["cookie"] = "sid=" + sid }, Array.Empty<byte>());
+        var sid = Cookie(reply.headers, "wsfed_caep_csharp_sid");
+        var home = app.Handle("GET", "/", new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_sid=" + sid }, Array.Empty<byte>());
         var homePage = Encoding.UTF8.GetString(home.body);
         Assert.Contains("Signed in as <strong>alice-1234</strong>", homePage);
         Assert.Contains("role=\"tablist\"", homePage);
@@ -293,12 +293,12 @@ public class PepTests
         Assert.Contains(">Policy enforcement</a>", homePage);
         Assert.Contains(StubIdp.IdPEntity, homePage);
 
-        var order = app.Handle("GET", "/orders/42", new Dictionary<string, string> { ["cookie"] = "sid=" + sid }, Array.Empty<byte>());
+        var order = app.Handle("GET", "/orders/42", new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_sid=" + sid }, Array.Empty<byte>());
         var orderPage = Encoding.UTF8.GetString(order.body);
         Assert.Equal(403, order.status);
         Assert.Contains("no pep section is configured", orderPage);
         Assert.Contains("could not decide", orderPage);
-        var status = app.Handle("GET", "/pep-status", new Dictionary<string, string> { ["cookie"] = "sid=" + sid }, Array.Empty<byte>());
+        var status = app.Handle("GET", "/pep-status", new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_sid=" + sid }, Array.Empty<byte>());
         Assert.Equal(200, status.status);
         Assert.Contains("\"configured\":false", Encoding.UTF8.GetString(status.body).Replace(" ", ""));
     }
