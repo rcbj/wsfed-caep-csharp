@@ -457,11 +457,11 @@ public class ConcurrencyTests
     static async Task<string> SignInThroughTheDemo(Site site, string user, TimeSpan? sessionLifetime = null)
     {
         using var login = await site.Send(HttpMethod.Get, "/login", "");
-        var pending = CookieOf(login, "wsfed_pending", out _);
+        var pending = CookieOf(login, "wsfed_caep_csharp_pending", out _);
         var wctx = Query(login.Headers.Location!.ToString())["wctx"];
-        using var reply = await site.Send(HttpMethod.Post, "/wsfed", "wsfed_pending=" + pending, Form(user, wctx, sessionLifetime));
+        using var reply = await site.Send(HttpMethod.Post, "/wsfed", "wsfed_caep_csharp_pending=" + pending, Form(user, wctx, sessionLifetime));
         Assert.Equal(HttpStatusCode.SeeOther, reply.StatusCode);
-        var sid = CookieOf(reply, "sid", out var attributes);
+        var sid = CookieOf(reply, "wsfed_caep_csharp_sid", out var attributes);
         var maxAge = int.Parse(System.Text.RegularExpressions.Regex.Match(attributes, "Max-Age=(\\d+)").Groups[1].Value);
         Assert.InRange(maxAge, 1, (int)(sessionLifetime ?? App.SessionLifetime).TotalSeconds);
         return sid;
@@ -487,7 +487,7 @@ public class ConcurrencyTests
         Assert.Equal(Users, sids.Distinct().Count());
         var pages = await Task.WhenAll(Enumerable.Range(0, Users).Select(async k =>
         {
-            using var page = await site.Send(HttpMethod.Get, "/", "sid=" + sids[k]);
+            using var page = await site.Send(HttpMethod.Get, "/", "wsfed_caep_csharp_sid=" + sids[k]);
             return await page.Content.ReadAsStringAsync();
         }));
         for (var k = 0; k < Users; k++)
@@ -496,10 +496,10 @@ public class ConcurrencyTests
             for (var other = 0; other < Users; other++)
                 if (other != k) Assert.DoesNotContain("<strong>demo-user-" + other + "</strong>", pages[k]);
         }
-        (await site.Send(HttpMethod.Get, "/wsfed?wa=wsignoutcleanup1.0", "sid=" + sids[0])).Dispose();
-        using (var gone = await site.Send(HttpMethod.Get, "/", "sid=" + sids[0]))
+        (await site.Send(HttpMethod.Get, "/wsfed?wa=wsignoutcleanup1.0", "wsfed_caep_csharp_sid=" + sids[0])).Dispose();
+        using (var gone = await site.Send(HttpMethod.Get, "/", "wsfed_caep_csharp_sid=" + sids[0]))
             Assert.DoesNotContain("demo-user-0", await gone.Content.ReadAsStringAsync());
-        using (var kept = await site.Send(HttpMethod.Get, "/", "sid=" + sids[1]))
+        using (var kept = await site.Send(HttpMethod.Get, "/", "wsfed_caep_csharp_sid=" + sids[1]))
             Assert.Contains("Signed in as <strong>demo-user-1</strong>", await kept.Content.ReadAsStringAsync());
     }
 
@@ -511,12 +511,12 @@ public class ConcurrencyTests
         // cookie says so too, and after that the session is never answered.
         var sid = await SignInThroughTheDemo(site, "expiring-user", TimeSpan.FromSeconds(2));
         var fresh = await SignInThroughTheDemo(site, "fresh-user");
-        using (var page = await site.Send(HttpMethod.Get, "/", "sid=" + sid))
+        using (var page = await site.Send(HttpMethod.Get, "/", "wsfed_caep_csharp_sid=" + sid))
             Assert.Contains("expiring-user", await page.Content.ReadAsStringAsync());
         await Task.Delay(2500);
-        using (var page = await site.Send(HttpMethod.Get, "/", "sid=" + sid))
+        using (var page = await site.Send(HttpMethod.Get, "/", "wsfed_caep_csharp_sid=" + sid))
             Assert.DoesNotContain("expiring-user", await page.Content.ReadAsStringAsync());
-        using (var page = await site.Send(HttpMethod.Get, "/", "sid=" + fresh))
+        using (var page = await site.Send(HttpMethod.Get, "/", "wsfed_caep_csharp_sid=" + fresh))
             Assert.Contains("fresh-user", await page.Content.ReadAsStringAsync());
     }
 

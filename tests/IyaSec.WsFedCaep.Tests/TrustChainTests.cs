@@ -309,12 +309,12 @@ public class LiveStatusTests
         var app = new App(rp, null);
         var (_, loginHeaders, _) = app.Handle("GET", "/login", new Dictionary<string, string>(), Array.Empty<byte>());
         var location = loginHeaders.First(h => h.Name == "location").Value;
-        var pending = CookieOf(loginHeaders, "wsfed_pending");
+        var pending = CookieOf(loginHeaders, "wsfed_caep_csharp_pending");
         var wctx = RelyingParty.FirstMap(new Uri(location).Query.TrimStart('?'))["wctx"];
         var form = "wa=wsignin1.0&wresult=" + Uri.EscapeDataString(StubIdp.WResult(new WResultOptions { Token = StubIdp.SignedAssertion().Xml, TokenSet = true })) + "&wctx=" + Uri.EscapeDataString(wctx);
-        var (status, headers, _) = app.Handle("POST", "/wsfed", new Dictionary<string, string> { ["cookie"] = "wsfed_pending=" + pending }, Encoding.UTF8.GetBytes(form));
+        var (status, headers, _) = app.Handle("POST", "/wsfed", new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_pending=" + pending }, Encoding.UTF8.GetBytes(form));
         Assert.Equal(303, status);
-        sid = CookieOf(headers, "sid");
+        sid = CookieOf(headers, "wsfed_caep_csharp_sid");
         return app;
     }
 
@@ -331,7 +331,7 @@ public class LiveStatusTests
 
     static JsonElement Status(App app, string sid)
     {
-        var (status, headers, body) = app.Handle("GET", "/live-status", new Dictionary<string, string> { ["cookie"] = "sid=" + sid }, Array.Empty<byte>());
+        var (status, headers, body) = app.Handle("GET", "/live-status", new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_sid=" + sid }, Array.Empty<byte>());
         Assert.Equal(200, status);
         Assert.Equal("application/json", headers.First(h => h.Name == "content-type").Value);
         var text = Encoding.UTF8.GetString(body);

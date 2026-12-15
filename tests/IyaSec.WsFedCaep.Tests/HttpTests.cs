@@ -67,7 +67,7 @@ public class HttpTests
             Assert.Equal(StubIdp.Passive, location.GetLeftPart(UriPartial.Path));
             var query = RelyingParty.FirstMap(location.Query.TrimStart('?'));
             Assert.Equal("wsignin1.0", query["wa"]);
-            var pending = Cookie(login, "wsfed_pending");
+            var pending = Cookie(login, "wsfed_caep_csharp_pending");
             var made = StubIdp.SignedAssertion();
             var result = StubIdp.WResult(new WResultOptions { Token = made.Xml, TokenSet = true });
             var form = new FormUrlEncodedContent(new Dictionary<string, string>
@@ -77,13 +77,13 @@ public class HttpTests
                 ["wctx"] = query["wctx"],
             });
             var post = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/wsfed") { Content = form };
-            post.Headers.TryAddWithoutValidation("cookie", "wsfed_pending=" + pending);
+            post.Headers.TryAddWithoutValidation("cookie", "wsfed_caep_csharp_pending=" + pending);
             var reply = client.SendAsync(post).GetAwaiter().GetResult();
             var replyBody = reply.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             Assert.Equal(303, (int)reply.StatusCode);
             Assert.True(replyBody == "" || reply.IsSuccessStatusCode || (int)reply.StatusCode == 303, replyBody);
-            var sid = Cookie(reply, "sid");
-            var home = client.SendAsync(Get(baseUrl + "/", "sid=" + sid)).GetAwaiter().GetResult();
+            var sid = Cookie(reply, "wsfed_caep_csharp_sid");
+            var home = client.SendAsync(Get(baseUrl + "/", "wsfed_caep_csharp_sid=" + sid)).GetAwaiter().GetResult();
             var page = home.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             Assert.Contains("Signed in as <strong>alice-1234</strong>", page);
             Assert.Contains("role=\"tablist\"", page);
@@ -91,10 +91,10 @@ public class HttpTests
             Assert.Contains("CAEP &amp; RISC events", page);
             Assert.Contains(">Policy enforcement</a>", page);
             Assert.Contains(StubIdp.IdPEntity, page);
-            var cleanup = client.SendAsync(Get(baseUrl + "/wsfed?wa=wsignoutcleanup1.0", "sid=" + sid)).GetAwaiter().GetResult();
+            var cleanup = client.SendAsync(Get(baseUrl + "/wsfed?wa=wsignoutcleanup1.0", "wsfed_caep_csharp_sid=" + sid)).GetAwaiter().GetResult();
             Assert.Equal("image/gif", cleanup.Content.Headers.ContentType?.MediaType);
             cleanup.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
-            var after = client.SendAsync(Get(baseUrl + "/", "sid=" + sid)).GetAwaiter().GetResult();
+            var after = client.SendAsync(Get(baseUrl + "/", "wsfed_caep_csharp_sid=" + sid)).GetAwaiter().GetResult();
             Assert.Contains("Sign in with WS-Federation", after.Content.ReadAsStringAsync().GetAwaiter().GetResult());
             var logout = client.SendAsync(new HttpRequestMessage(HttpMethod.Post, baseUrl + "/logout")).GetAwaiter().GetResult();
             logout.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
