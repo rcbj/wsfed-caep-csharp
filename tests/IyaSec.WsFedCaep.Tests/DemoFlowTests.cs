@@ -147,16 +147,16 @@ public class DemoFlowTests
         var login = app.Handle("GET", "/login", new Dictionary<string, string>(), Array.Empty<byte>());
         Assert.Equal(302, login.status);
         var location = Header(login.headers, "location");
-        var pending = Cookie(login.headers, "wsfed_pending");
+        var pending = Cookie(login.headers, "wsfed_caep_csharp_pending");
         var query = RelyingParty.FirstMap(new Uri(location).Query.TrimStart('?'));
         var made = StubIdp.SignedAssertion(new AssertionOptions { NameId = user });
         var result = StubIdp.WResult(new WResultOptions { Token = made.Xml, TokenSet = true });
         var form = "wa=" + Uri.EscapeDataString("wsignin1.0")
             + "&wresult=" + Uri.EscapeDataString(result)
             + "&wctx=" + Uri.EscapeDataString(query["wctx"]);
-        var reply = app.Handle("POST", "/wsfed", new Dictionary<string, string> { ["cookie"] = "wsfed_pending=" + pending }, Encoding.UTF8.GetBytes(form));
+        var reply = app.Handle("POST", "/wsfed", new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_pending=" + pending }, Encoding.UTF8.GetBytes(form));
         Assert.Equal(303, reply.status);
-        var sid = Cookie(reply.headers, "sid");
+        var sid = Cookie(reply.headers, "wsfed_caep_csharp_sid");
         Assert.True(sid.Length > 0, "sign-in set no sid");
         return sid;
     }
@@ -165,7 +165,7 @@ public class DemoFlowTests
     {
         var headers = sid.Length == 0
             ? new Dictionary<string, string>()
-            : new Dictionary<string, string> { ["cookie"] = "sid=" + sid };
+            : new Dictionary<string, string> { ["cookie"] = "wsfed_caep_csharp_sid=" + sid };
         var answer = app.Handle(method, path, headers, Array.Empty<byte>());
         return (answer.status, Encoding.UTF8.GetString(answer.body));
     }
