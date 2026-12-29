@@ -25,11 +25,11 @@ internal sealed record AlgorithmRow(string Kind, string Id, CryptoProvider Provi
 /// <summary>
 /// The algorithm table: the ONE place a provider is chosen for every algorithm this library
 /// verifies or decrypts. <see cref="JoseProviders"/> (JWS) and <see cref="XmlSignature"/>
-/// (XML Signature, through <see cref="SamlSignedXml"/> and <see cref="SignedInfoDescription"/>) read it; XML Encryption is all Iya
+/// (XML Signature, through <see cref="SamlSignedXml"/> and <see cref="XmlSignatureDescriptions"/>) read it; XML Encryption is all Iya
 /// (<see cref="XmlDecryption"/>), because System.Security.Cryptography.Xml's EncryptedXml has none
 /// of xmlenc11's RSA-OAEP, AES-GCM, ECDH-ES or ML-KEM. Moving an algorithm to the standard library
 /// is changing its row from <see cref="CryptoProvider.Iya"/> to <see cref="CryptoProvider.Standard"/>
-/// (and, for XML Signature, nothing else: <see cref="SignedInfoDescription"/> is then not registered for it).
+/// (and, for XML Signature, nothing else: no description is then registered for it).
 /// <c>AlgorithmTableTests</c> lists every Iya row with what it waits for. Which algorithms are
 /// accepted at all is <see cref="SignatureAlgorithms"/>, unchanged; this table only says who does them.
 /// </summary>

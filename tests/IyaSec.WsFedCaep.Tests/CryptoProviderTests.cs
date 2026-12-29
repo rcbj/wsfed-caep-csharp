@@ -68,10 +68,10 @@ public class CryptoProviderTests
         Assert.All(SignatureAlgorithms.Jws, alg => Assert.True(AlgorithmTable.Has(AlgorithmTable.Jws, alg), alg));
         Assert.All(SignatureAlgorithms.Xml, method => Assert.True(AlgorithmTable.Has(AlgorithmTable.XmlSignature, method.Uri), method.Uri));
         Assert.All(XmlDecryption.GcmCiphers.Concat(XmlDecryption.CbcCiphers), uri => Assert.True(AlgorithmTable.Has(AlgorithmTable.XmlContent, uri), uri));
-        // Only the Iya XML Signature methods get SignedInfoDescription; a Standard one is SignedXml's.
-        Assert.All(SignedInfoDescription.Registered, uri => Assert.Equal(CryptoProvider.Iya, AlgorithmTable.Of(AlgorithmTable.XmlSignature, uri)));
+        // Only the Iya XML Signature methods get a registered description; a Standard one is SignedXml's.
+        Assert.All(XmlSignature.IyaMethods, uri => Assert.Equal(CryptoProvider.Iya, AlgorithmTable.Of(AlgorithmTable.XmlSignature, uri)));
         Assert.All(AlgorithmTable.Rows.Where(row => row.Kind == AlgorithmTable.XmlSignature && row.Provider == CryptoProvider.Iya),
-            row => Assert.Contains(row.Id, SignedInfoDescription.Registered));
+            row => Assert.Contains(row.Id, XmlSignature.IyaMethods));
     }
 
     [Fact]
@@ -183,6 +183,18 @@ public class CryptoProviderTests
         var err = Assert.Throws<WsFedException>(() => XmlSignature.VerifySigned(assertion, new[] { cert }, "the assertion"));
         Assert.Equal("signature", err.Code);
         Assert.Contains("does not verify", err.Message);
+        // So does SamlSignedXml used directly.
+        var direct = new SamlSignedXml(doc);
+        direct.LoadXml((XmlElement)assertion.GetElementsByTagName("Signature", "http://www.w3.org/2000/09/xmldsig#")[0]!);
+        Assert.False(direct.CheckSignature(cert.GetRSAPublicKey()!));
+        Assert.Null(direct.Resolved);
+        // And a signature over the one carrier of its ID still verifies through it.
+        var made = StubIdp.SignedAssertion();
+        var good = Parse(made.Xml);
+        var checker = new SamlSignedXml(good);
+        checker.LoadXml((XmlElement)good.GetElementsByTagName("Signature", "http://www.w3.org/2000/09/xmldsig#")[0]!);
+        Assert.True(checker.CheckSignature(cert.GetRSAPublicKey()!));
+        Assert.Equal(made.Id, checker.Resolved!.GetAttribute("ID"));
     }
 
     /// <summary>
