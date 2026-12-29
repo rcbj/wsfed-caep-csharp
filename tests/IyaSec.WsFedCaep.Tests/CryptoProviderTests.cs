@@ -183,10 +183,19 @@ public class CryptoProviderTests
         var err = Assert.Throws<WsFedException>(() => XmlSignature.VerifySigned(assertion, new[] { cert }, "the assertion"));
         Assert.Equal("signature", err.Code);
         Assert.Contains("does not verify", err.Message);
-        // So does SamlSignedXml used directly.
+        // So does SamlSignedXml used directly: it throws CryptographicException (LoadXml may already
+        // resolve the reference) or answers false, and never resolves.
         var direct = new SamlSignedXml(doc);
-        direct.LoadXml((XmlElement)assertion.GetElementsByTagName("Signature", "http://www.w3.org/2000/09/xmldsig#")[0]!);
-        Assert.False(direct.CheckSignature(cert.GetRSAPublicKey()!));
+        var directly = false;
+        try
+        {
+            direct.LoadXml((XmlElement)assertion.GetElementsByTagName("Signature", "http://www.w3.org/2000/09/xmldsig#")[0]!);
+            directly = direct.CheckSignature(cert.GetRSAPublicKey()!);
+        }
+        catch (System.Security.Cryptography.CryptographicException)
+        {
+        }
+        Assert.False(directly);
         Assert.Null(direct.Resolved);
         // And a signature over the one carrier of its ID still verifies through it.
         var made = StubIdp.SignedAssertion();

@@ -176,8 +176,7 @@ public static class XmlSignature
             // The signature check consumes only the element SignedXml resolved: the reference must
             // resolve to el itself, and to nothing else.
             var checker = new StrictSignedXml(el, elementId);
-            checker.LoadXml(sigEl);
-            if (Checks(checker, method, cert) && ReferenceEquals(checker.Resolved, el))
+            if (Checks(checker, sigEl, method, cert) && ReferenceEquals(checker.Resolved, el))
             {
                 verified = true;
                 break;
@@ -194,10 +193,12 @@ public static class XmlSignature
     /// SLH-DSA go through <see cref="XmlSignatureDescriptions"/>, with the certificate's ECDsa key
     /// or its subjectPublicKeyInfo (<see cref="XmlPqKey"/>).
     /// </summary>
-    static bool Checks(SamlSignedXml checker, SignatureAlgorithms.XmlMethod method, X509Certificate2 cert)
+    static bool Checks(SamlSignedXml checker, XmlElement signature, SignatureAlgorithms.XmlMethod method, X509Certificate2 cert)
     {
         try
         {
+            // LoadXml already resolves the Reference, so a reference to no element or to several throws here.
+            checker.LoadXml(signature);
             if (method.Kind == "RSA")
             {
                 using var rsa = cert.GetRSAPublicKey();
