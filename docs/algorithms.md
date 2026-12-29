@@ -54,18 +54,30 @@ Every signature an iya-sts identity provider can put on what this library receiv
 - **Signing:** the relying party makes no XML signature of its own; `XmlSignature.SignEnveloped` (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`, exclusive canonicalization, SHA-256 digest) is there for the test suite's stub identity provider.
 - **Canonicalization:** `SignedXml` checks the digests. A Reference whose Transforms list no canonicalization (iya-sts's ECDSA signatures list only `enveloped-signature`) is serialized with inclusive Canonical XML 1.0, in the context of the document, as XML Signature requires. DigestMethod is SHA-256, SHA-384 or SHA-512. The ECDSA and post-quantum methods go through `XmlSignatureDescriptions`, registered with `CryptoConfig` for those URIs only; the reference must resolve to the element being consumed and to nothing else.
 
-**`CryptoConfig` is process-wide.** The `SignatureDescription`s are registered with `CryptoConfig.AddAlgorithm`, which maps a SignatureMethod URI to a type for every `SignedXml` in the process. So using this library turns ECDSA, ML-DSA and SLH-DSA on for any other code in the same process that uses `SignedXml`, and a later registration of the same URI by other code replaces this library's. saml2-sp-csharp and wsfed-caep-csharp register descriptions of one shared shape (`XmlSignatureDescriptions`): ECDSA takes an `ECDsa` key, and ML-DSA and SLH-DSA take a key whose `ExportSubjectPublicKeyInfo` is the certificate's. So the two libraries work in one process whichever registered last. Before every check, this library asks `CryptoConfig` what `SignedXml` will get. For an RSA method that must be nothing, because `CryptoConfig` holds no RSA description and `SignedXml` then uses .NET's own. For the other methods it must be this library's type, or the same type from the other library: the same name and namespace, from the assembly `IyaSec.Saml2Sp` or `IyaSec.WsFedCaep`, with the same public key token. If it is anything else, the signature is refused with "another SignatureDescription is registered for it in this process (CryptoConfig)".
+**`CryptoConfig` is process-wide.** The `SignatureDescription`s are registered with `CryptoConfig.AddAlgorithm`, which maps a SignatureMethod URI to a type for every `SignedXml` in the process. So using this library turns ECDSA, ML-DSA and SLH-DSA on for any other code in the same process that uses `SignedXml`, and a later registration of the same URI by other code replaces this library's. saml2-sp-csharp and wsfed-caep-csharp register descriptions of one shared shape (`XmlSignatureDescriptions`): ECDSA takes an `ECDsa` key, and ML-DSA and SLH-DSA take a key whose `ExportSubjectPublicKeyInfo` is the certificate's. So the two libraries work in one process whichever registered last. Before every check, this library asks `CryptoConfig` what `SignedXml` will get. For an RSA method that must be nothing, because `CryptoConfig` holds no RSA description and `SignedXml` then uses .NET's own. For the other methods it must be this library's type, or the same type from the other library: the same name and namespace, from an assembly whose simple name is `IyaSec.Saml2Sp` or `IyaSec.WsFedCaep`.
+
+Neither assembly is strong-named, so this is a check by name. It catches a registration made by accident or by an unrelated library. It is not a security boundary against code already running in the process.
+
+The check also covers every other name that `SignedXml`, or .NET's RSA description, resolves through `CryptoConfig` for a signature this library accepts. Each must resolve to nothing or to .NET's own implementation:
+
+- the RSA deformatter (`RSAPKCS1SignatureDeformatter`)
+- the hash names `SHA256`, `SHA384` and `SHA512`
+- every accepted DigestMethod URI
+- the four canonicalization URIs
+- the enveloped-signature transform
+
+If anything else is registered, the signature is refused with "another implementation is registered in this process (CryptoConfig) for it or for an algorithm it uses".
 
 Two limits follow from `CryptoConfig` being process-wide:
 
-- `SignedXml` looks the description up again inside `CheckSignature`. Code in the same process that registers another type between that check and the lookup is not seen. This gap cannot be closed while `SignedXml` chooses the description, and code that can call `CryptoConfig.AddAlgorithm` can do harm in other ways too.
+- `SignedXml` looks the description and those names up again inside `CheckSignature`. Code in the same process that registers another type between that check and those lookups is not seen. This gap cannot be closed while `SignedXml` chooses the description, and code that can call `CryptoConfig.AddAlgorithm` can do harm in other ways too.
 - Registration silently replaces any description the application registered earlier for one of these URIs, such as an ECDSA `SignatureDescription` of its own, because `CryptoConfig` keeps the last registration. An application that registers its own after this library will find this library refusing those signatures.
 
 **`SamlSignedXml` and `SignedInfoDescription`.**
 
-- `SamlSignedXml` resolves a Reference only to the one element of the document that carries its ID (`ID`, `Id` or `id`), and otherwise throws `CryptographicException`, so `SignedXml` cannot fall back to an object inside the signature.
-- Its `CheckSignature(AsymmetricAlgorithm)` answers false in that case, and `Resolved` names the element that was checked.
-- `SignedInfoDescription` is `[Obsolete]`. It is no longer registered, so `SignedXml.CheckSignature(CertificateKey)` answers false for ECDSA, ML-DSA and SLH-DSA. Use `XmlSignature.VerifySigned`.
+- `SamlSignedXml` resolves a Reference only to the one element of the document that carries its ID (`ID`, `Id` or `id`), and otherwise throws `CryptographicException`. A Reference to an `Object` inside the signature does not resolve.
+- `LoadXml` can throw that exception. Every `CheckSignature` overload and `CheckSignatureReturningKey` declared on `SamlSignedXml` answers false instead, and `Resolved` names the element that was checked. Called through a `SignedXml`-typed reference, the exception propagates.
+- `SignedInfoDescription` is no longer registered, so `SignedXml.CheckSignature(CertificateKey)` answers false for ECDSA, ML-DSA and SLH-DSA. Use `XmlSignature.VerifySigned`. The type stays, hidden from IntelliSense, so code that names it still builds.
 
 **JWS size.** `JsonWebTokenHandler` reads tokens up to 2 MiB, the most this library's HTTP client reads from a response. The handler's own default is 250 KB.
 - **iya-sts ECDSA tokens ([rcbj/iya-sts#2692](https://github.com/rcbj/iya-sts/issues/2692)):** until that defect is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested, and in WS-Federation it is always nested in the RSTR: iya-sts omits the exclusive-c14n transform, so the assertion is canonicalized inclusively with the RSTR's namespace declarations. Use an RSA or post-quantum signing key for the WS-Federation realm until then. This library follows XML Signature and does not work around it.
