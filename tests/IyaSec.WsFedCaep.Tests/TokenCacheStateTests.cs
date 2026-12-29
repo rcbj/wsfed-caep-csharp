@@ -104,4 +104,135 @@ public class TokenCacheStateTests
         var again = Assert.Throws<WsFedException>(() => rp.HandleReply(new ReplyRequest { Method = "POST", Url = "/wsfed", Body = body }, null));
         Assert.Equal("replay", again.Code);
     }
+
+    [Fact]
+    public void ASessionThatExpiresOrIsDroppedLeavesTheStreamAsAnUntrackedOneDoes()
+    {
+        using var stub = new SsfTests.Stub { PublishSubjects = true };
+        var index = new MemorySessionIndex(0, new TokenCacheOptions { AbsoluteLifetime = TimeSpan.FromMilliseconds(300) });
+        var receiver = new SignalsReceiver(stub.Url, (_, _) => { }, new ReceiverOptions { PollIntervalMs = 60000, Index = index, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-erin", SsfTests.LoginOf("erin", "IDP-E"));
+            Assert.Contains((true, "urn:uuid:erin"), stub.SubjectCalls);
+            Thread.Sleep(400);
+            // Contains no longer deletes an expired row: the drop goes
+            // through the lookup, which sends Remove Subject.
+            Assert.False(receiver.IsTracked("L-erin"));
+            Assert.DoesNotContain((false, "urn:uuid:erin"), stub.SubjectCalls);
+            Assert.Empty(index.ByPerson("urn:uuid:erin"));
+            Assert.Contains((false, "urn:uuid:erin"), stub.SubjectCalls);
+            // A later Untrack finds nothing and sends nothing twice.
+            receiver.Untrack("L-erin");
+            Assert.Single(stub.SubjectCalls, call => call == (false, "urn:uuid:erin"));
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+        // Without a lookup in between, Untrack of an expired row still sends it.
+        using var other = new SsfTests.Stub { PublishSubjects = true };
+        var late = new MemorySessionIndex(0, new TokenCacheOptions { AbsoluteLifetime = TimeSpan.FromMilliseconds(200) });
+        var second = new SignalsReceiver(other.Url, (_, _) => { }, new ReceiverOptions { PollIntervalMs = 60000, Index = late, Log = new SsfTests.MemLog() });
+        second.Start();
+        try
+        {
+            second.Track("L-fay", SsfTests.LoginOf("fay", "IDP-F"));
+            Thread.Sleep(300);
+            Assert.False(second.IsTracked("L-fay"));
+            second.Untrack("L-fay");
+            Assert.Single(other.SubjectCalls, call => call == (false, "urn:uuid:fay"));
+        }
+        finally
+        {
+            second.Stop();
+        }
+    }
+
+    [Fact]
+    public void TheBoundDropsTheOldestSessionAddedAndRaisesIt()
+    {
+        var index = new MemorySessionIndex(2);
+        var dropped = new List<string>();
+        index.Dropped += session => dropped.Add(session.LocalId);
+        index.Add(new Session { LocalId = "a", Person = "p" });
+        index.Add(new Session { LocalId = "b", Person = "p" });
+        index.Add(new Session { LocalId = "a", Person = "p", Email = "again@example.com" });
+        index.Add(new Session { LocalId = "c", Person = "p" });
+        Assert.Equal(new[] { "a" }, dropped);
+        index.Remove("b");
+        index.Add(new Session { LocalId = "d", Person = "p" });
+        Assert.Equal(new[] { "a" }, dropped);
+        Assert.Equal(new[] { "c", "d" }, index.ByPerson("p"));
+    }
+
+    [Fact]
+    public void Concurrency_the_session_index_keeps_every_session_added_at_once()
+    {
+        var index = new MemorySessionIndex();
+        const int Threads = 8;
+        const int Each = 200;
+        using var barrier = new Barrier(Threads);
+        var workers = Enumerable.Range(0, Threads).Select(k => new Thread(() =>
+        {
+            barrier.SignalAndWait();
+            for (var i = 0; i < Each; i++)
+            {
+                var local = "L-" + k + "-" + i;
+                index.Add(new Session { LocalId = local, Person = "p" + (k % 2), Email = "e" + k + "@example.com", IdPSession = "S-" + k + "-" + i });
+                if (i % 2 == 1) Assert.Equal(local, index.Take(local)!.LocalId);
+                if (i % 50 == 0) index.ByPerson("p" + (k % 2));
+            }
+        })).ToList();
+        workers.ForEach(t => t.Start());
+        workers.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(60))));
+        Assert.Equal(Threads / 2 * Each / 2, index.ByPerson("p0").Count);
+        Assert.Equal(Threads / 2 * Each / 2, index.ByPerson("p1").Count);
+        for (var k = 0; k < Threads; k++) Assert.Equal(Each / 2, index.ByEmail("e" + k + "@example.com").Count);
+        Assert.Equal(new[] { "L-3-4" }, index.ByIdPSession("S-3-4"));
+        Assert.Empty(index.ByIdPSession("S-3-5"));
+        Assert.Equal(Threads * Each / 2, Held(index).Count);
+    }
+
+    [Fact]
+    public void AnEventEndsExactlyTheSessionsItNames()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-a1", SsfTests.LoginOf("alice", "IDP-A1"));
+            receiver.Track("L-a2", SsfTests.LoginOf("alice", "IDP-A2"));
+            receiver.Track("L-b1", SsfTests.LoginOf("bob", "IDP-B1"));
+            stub.Put(Events.Catalog["session_revoked"], SsfTests.Complex(stub.Url, "alice", "IDP-A2"), null, null, "", "");
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-a2" }, ended);
+            Assert.True(receiver.IsTracked("L-a1"));
+            Assert.True(receiver.IsTracked("L-b1"));
+            Assert.False(receiver.IsTracked("L-a2"));
+            stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "iss_sub", ["iss"] = stub.Url, ["sub"] = "urn:uuid:alice" }, null, null, "", "");
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-a2", "L-a1" }, ended);
+            Assert.True(receiver.IsTracked("L-b1"));
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void AddKeepsASealedCopyAndLeavesTheCallersSessionAsItWas()
+    {
+        var index = new MemorySessionIndex();
+        var mine = new Session { LocalId = "L-1", Person = "urn:uuid:x", Email = "Mixed@Example.com", IdPSession = "S" };
+        index.Add(mine);
+        Assert.Equal("Mixed@Example.com", mine.Email);
+        mine.Person = "urn:uuid:changed";
+        Assert.Equal(new[] { "L-1" }, index.ByPerson("urn:uuid:x"));
+        Assert.Empty(index.ByPerson("urn:uuid:changed"));
+    }
 }

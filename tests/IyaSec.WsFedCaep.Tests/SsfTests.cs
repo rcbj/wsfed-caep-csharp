@@ -53,6 +53,9 @@ public class SsfTests
         public List<Dictionary<string, object?>> Streams { get; } = new();
         public List<Dictionary<string, object?>> Verifications { get; } = new();
         public int VerifyStatus = 204;
+        // Off unless a test asks: the Add/Remove Subject endpoints, and what they were sent.
+        public bool PublishSubjects;
+        public List<(bool Add, string Sub)> SubjectCalls { get; } = new();
         public RSA Key { get; } = RSA.Create(2048);
         public RSA Other { get; } = RSA.Create(2048);
         public Dictionary<string, object?> Jwk { get; }
@@ -123,6 +126,18 @@ public class SsfTests
                         ["verification_endpoint"] = Url + "/ssf/verify",
                         ["delivery_methods_supported"] = new[] { "urn:ietf:rfc:8936" },
                     };
+                    if (PublishSubjects)
+                    {
+                        ((Dictionary<string, object?>)body)["add_subject_endpoint"] = Url + "/ssf/subjects:add";
+                        ((Dictionary<string, object?>)body)["remove_subject_endpoint"] = Url + "/ssf/subjects:remove";
+                    }
+                }
+                else if (path.StartsWith("/ssf/subjects:", StringComparison.Ordinal) && ctx.Request.HttpMethod == "POST")
+                {
+                    var subject = parsed?.GetValueOrDefault("subject") as Dictionary<string, object?>;
+                    var who = subject?.GetValueOrDefault("sub") as string ?? subject?.GetValueOrDefault("email") as string ?? "";
+                    SubjectCalls.Add((path.EndsWith("add", StringComparison.Ordinal), who));
+                    body = new Dictionary<string, object?>();
                 }
                 else if (path == "/jwks")
                 {
