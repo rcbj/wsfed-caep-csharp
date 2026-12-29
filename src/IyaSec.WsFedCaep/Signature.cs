@@ -82,6 +82,7 @@ public class SamlSignedXml : SignedXml
     {
         AsymmetricAlgorithm? key = null;
         var ok = Checked(() => base.CheckSignatureReturningKey(out key));
+        if (!ok) key?.Dispose();
         signingKey = ok ? key : null;
         return ok;
     }

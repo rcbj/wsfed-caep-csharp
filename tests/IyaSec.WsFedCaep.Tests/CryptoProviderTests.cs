@@ -160,6 +160,77 @@ public class CryptoProviderTests
     }
 
     /// <summary>
+    /// Every check SamlSignedXml declares answers false for a signature whose Reference names an
+    /// Object inside the signature, leaves <see cref="SamlSignedXml.Resolved"/> null, and returns no key.
+    /// </summary>
+    [Theory]
+    [InlineData("CheckSignature()")]
+    [InlineData("CheckSignature(X509Certificate2, true)")]
+    [InlineData("CheckSignature(KeyedHashAlgorithm)")]
+    [InlineData("CheckSignatureReturningKey")]
+    public void EveryCheckOfSamlSignedXmlRefusesAnObjectReference(string overload)
+    {
+        const string id = "_object-reference";
+        var cert = X509Certificate2.CreateFromPem(StubIdp.IdPCert);
+        using var key = System.Security.Cryptography.RSA.Create();
+        key.ImportFromPem(StubIdp.IdPKey);
+        var doc = Parse(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_other\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\">" +
+            "<saml:Issuer>https://idp.test</saml:Issuer>" + ProviderFixtures.SignatureOverAnObject(key, cert, id) + "</saml:Assertion>");
+        var checker = new SamlSignedXml(doc);
+        checker.LoadXml((XmlElement)doc.GetElementsByTagName("Signature", "http://www.w3.org/2000/09/xmldsig#")[0]!);
+        // Plain SignedXml accepts it: the Reference resolves to the Object.
+        var plain = new System.Security.Cryptography.Xml.SignedXml(doc);
+        plain.LoadXml((XmlElement)doc.GetElementsByTagName("Signature", "http://www.w3.org/2000/09/xmldsig#")[0]!);
+        Assert.True(plain.CheckSignature(cert, true));
+        System.Security.Cryptography.AsymmetricAlgorithm? returned = null;
+        var ok = overload switch
+        {
+            "CheckSignature()" => checker.CheckSignature(),
+            "CheckSignature(X509Certificate2, true)" => checker.CheckSignature(cert, true),
+            "CheckSignature(KeyedHashAlgorithm)" => checker.CheckSignature(new System.Security.Cryptography.HMACSHA256(new byte[32])),
+            _ => checker.CheckSignatureReturningKey(out returned),
+        };
+        Assert.False(ok);
+        Assert.Null(checker.Resolved);
+        Assert.Null(returned);
+    }
+
+    sealed class ChoosesAnother : SamlSignedXml
+    {
+        public ChoosesAnother(XmlDocument document) : base(document) { }
+
+        protected override XmlElement? Choose(XmlDocument document, string idValue, XmlElement? carrier) => document.DocumentElement;
+    }
+
+    /// <summary>A subclass whose Choose answers an element other than the carrier of the ID is refused.</summary>
+    [Fact]
+    public void AChooseThatAnswersAnotherElementIsRefused()
+    {
+        var cert = X509Certificate2.CreateFromPem(StubIdp.IdPCert);
+        var made = StubIdp.SignedAssertion();
+        var doc = Parse("<w:Wrapper xmlns:w=\"urn:test\">" + made.Xml + "</w:Wrapper>");
+        var signature = (XmlElement)doc.GetElementsByTagName("Signature", "http://www.w3.org/2000/09/xmldsig#")[0]!;
+        var honest = new SamlSignedXml(doc);
+        honest.LoadXml(signature);
+        Assert.True(honest.CheckSignature(cert, true));
+        var checker = new ChoosesAnother(doc);
+        var ok = true;
+        try
+        {
+            // An enveloped-signature transform makes LoadXml resolve the Reference already.
+            checker.LoadXml(signature);
+            ok = checker.CheckSignature(cert, true);
+        }
+        catch (System.Security.Cryptography.CryptographicException)
+        {
+            ok = false;
+        }
+        Assert.False(ok);
+        Assert.Null(checker.Resolved);
+    }
+
+    /// <summary>
     /// The signature check consumes only the element SignedXml resolved: a signature whose
     /// reference SignedXml would resolve to something else (here an object inside the signature
     /// that carries the same ID as <c>Id</c>) is refused, although that signature is itself valid.
