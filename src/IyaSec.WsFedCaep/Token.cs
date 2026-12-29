@@ -237,7 +237,9 @@ static class Token
         if (notOnOrAfter != null && notOnOrAfter.Value.ToUnixTimeMilliseconds() > keep) keep = notOnOrAfter.Value.ToUnixTimeMilliseconds();
         keep += skew;
         IReplayCache replay = ctx.Replay ?? new MemoryReplayCache();
-        var replayId = ctx.IdPEntityId + " " + assertionId;
+        // The cache is never keyed by the raw id: the SHA-256 of the issuer and
+        // the id, the same in every process sharing an application's cache.
+        var replayId = TokenCacheSlots.Sha256(ctx.IdPEntityId + " " + assertionId);
         bool recorded;
         try { recorded = replay.CheckAndRecord(replayId, DateTimeOffset.FromUnixTimeMilliseconds(keep)); }
         catch (WsFedException ex) when (ex.Code == "replay") { throw; }

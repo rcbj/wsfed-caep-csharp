@@ -122,29 +122,72 @@ public sealed class Session
     public string Email { get; set; } = "";
     public string IdPSession { get; set; } = "";
     public DateTimeOffset? ExpiresAt { get; set; }
+
+    /// <summary>Names no person, address or session.</summary>
+    public override string ToString() => "Session([redacted])";
 }
 
+/// <summary>
+/// The sessions the Shared Signals receiver tracks. Each record is sealed (AES-256-GCM,
+/// <see cref="TokenCacheEnvelope"/>) under a random key held only in this process's memory, and
+/// kept under the HMAC-SHA-256 of its local id; the person, address and IdP session it is found
+/// by are kept only as HMACs, so a lookup hashes what it is asked for. A record is live until its
+/// <c>SessionNotOnOrAfter</c>, and never longer than <see cref="TokenCacheOptions.AbsoluteLifetime"/>
+/// (30 days by default, <c>0</c> for no cap), checked at read.
+/// </summary>
 public sealed class MemorySessionIndex
 {
+    sealed class Held
+    {
+        public string Sealed = "";
+        public string Person = "";
+        public string Email = "";
+        public string IdPSession = "";
+        public long Until;
+    }
+
+    const string Space = "wsfed-session-index";
     readonly object _gate = new();
-    readonly Dictionary<string, Session> _sessions = new();
+    readonly Dictionary<string, Held> _sessions = new(StringComparer.Ordinal);
     readonly int _max;
+    readonly TokenCacheOptions _options;
+    readonly MemoryCacheKeyProvider _keys = new();
     static readonly string[] MailAttributes =
     {
         "urn:oid:0.9.2342.19200300.100.1.3", "mail", "email",
         "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
     };
 
-    public MemorySessionIndex(int maxEntries = 0) { _max = maxEntries <= 0 ? 100000 : maxEntries; }
+    public MemorySessionIndex(int maxEntries = 0) : this(maxEntries, null) { }
+
+    /// <summary>An index of at most <paramref name="maxEntries"/> sessions, with this absolute lifetime cap.</summary>
+    public MemorySessionIndex(int maxEntries, TokenCacheOptions? options)
+    {
+        _max = maxEntries <= 0 ? 100000 : maxEntries;
+        _options = options ?? new TokenCacheOptions();
+    }
 
     public void Add(Session session)
     {
+        var email = session.Email.ToLowerInvariant();
+        var slot = Hash(session.LocalId);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var until = long.MaxValue;
+        if (session.ExpiresAt != null) until = session.ExpiresAt.Value.ToUnixTimeMilliseconds();
+        if (_options.AbsoluteLifetime > TimeSpan.Zero) until = Math.Min(until, now + (long)_options.AbsoluteLifetime.TotalMilliseconds);
+        var held = new Held
+        {
+            Sealed = Seal(slot, session.LocalId, session.Person, email, session.IdPSession, session.ExpiresAt),
+            Person = session.Person == "" ? "" : Hash("p\0" + session.Person),
+            Email = email == "" ? "" : Hash("e\0" + email),
+            IdPSession = session.IdPSession == "" ? "" : Hash("i\0" + session.IdPSession),
+            Until = until,
+        };
         lock (_gate)
         {
-            if (_sessions.Count >= _max && !_sessions.ContainsKey(session.LocalId))
+            if (_sessions.Count >= _max && !_sessions.ContainsKey(slot))
             {
-                var now = DateTimeOffset.UtcNow;
-                foreach (var key in _sessions.Where(pair => pair.Value.ExpiresAt != null && pair.Value.ExpiresAt <= now).Select(pair => pair.Key).ToList())
+                foreach (var key in _sessions.Where(pair => pair.Value.Until <= now).Select(pair => pair.Key).ToList())
                     _sessions.Remove(key);
                 while (_sessions.Count >= _max)
                 {
@@ -152,52 +195,137 @@ public sealed class MemorySessionIndex
                     _sessions.Remove(first);
                 }
             }
-            if (session.Email != "") session.Email = session.Email.ToLowerInvariant();
-            _sessions[session.LocalId] = session;
+            _sessions[slot] = held;
         }
     }
 
-    public void Remove(string localId) { lock (_gate) _sessions.Remove(localId); }
+    public void Remove(string localId)
+    {
+        var slot = Hash(localId);
+        lock (_gate) _sessions.Remove(slot);
+    }
 
     /// <summary>Tracked and not past its expiry. An expired row is dropped.</summary>
-    public bool Contains(string localId) => Find(session => session.LocalId == localId).Contains(localId);
+    public bool Contains(string localId)
+    {
+        var slot = Hash(localId);
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(slot, out var held)) return false;
+            if (held.Until > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) return true;
+            _sessions.Remove(slot);
+            return false;
+        }
+    }
 
     /// <summary>Removes the row even when it has expired, so untrack always forgets it.</summary>
     public Session? Take(string localId)
     {
+        var slot = Hash(localId);
+        Held? held;
         lock (_gate)
         {
-            if (!_sessions.TryGetValue(localId, out var session)) return null;
-            _sessions.Remove(localId);
-            return session;
+            if (!_sessions.TryGetValue(slot, out held)) return null;
+            _sessions.Remove(slot);
         }
+        return Open(slot, held.Sealed);
     }
 
-    public List<string> ByPerson(string person) => Find(session => session.Person == person);
+    public List<string> ByPerson(string person)
+    {
+        var wanted = Hash("p\0" + person);
+        return Find(session => session.Person == wanted);
+    }
+
     public List<string> ByEmail(string email)
     {
-        var wanted = email.ToLowerInvariant();
+        var wanted = Hash("e\0" + email.ToLowerInvariant());
         return Find(session => session.Email == wanted);
     }
-    public List<string> ByIdPSession(string idpSession) => Find(session => session.IdPSession == idpSession);
 
-    List<string> Find(Func<Session, bool> match)
+    public List<string> ByIdPSession(string idpSession)
     {
+        var wanted = Hash("i\0" + idpSession);
+        return Find(session => session.IdPSession == wanted);
+    }
+
+    // The matches are opened (one decryption each) to give back their local
+    // ids; the others are compared by hash only.
+    List<string> Find(Func<Held, bool> match)
+    {
+        var matched = new List<(string Slot, string Sealed)>();
         lock (_gate)
         {
-            var now = DateTimeOffset.UtcNow;
-            var list = new List<string>();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             foreach (var pair in _sessions.ToList())
             {
-                if (pair.Value.ExpiresAt != null && pair.Value.ExpiresAt <= now)
+                if (pair.Value.Until <= now)
                 {
                     _sessions.Remove(pair.Key);
                     continue;
                 }
-                if (match(pair.Value)) list.Add(pair.Key);
+                if (match(pair.Value)) matched.Add((pair.Key, pair.Value.Sealed));
             }
-            return list;
         }
+        var list = new List<string>();
+        foreach (var (slot, sealedRecord) in matched)
+        {
+            if (Open(slot, sealedRecord) is { } session) list.Add(session.LocalId);
+        }
+        return list;
+    }
+
+    string Hash(string value) => TokenCacheSlots.Session(_keys, value);
+
+    string Seal(string slot, string localId, string person, string email, string idpSession, DateTimeOffset? expiresAt)
+    {
+        var doc = new System.Text.Json.Nodes.JsonObject
+        {
+            ["l"] = localId, ["p"] = person, ["e"] = email, ["i"] = idpSession,
+        };
+        if (expiresAt != null) doc["x"] = expiresAt.Value.ToUnixTimeMilliseconds();
+        var plain = System.Text.Encoding.UTF8.GetBytes(doc.ToJsonString());
+        try
+        {
+            return TokenCacheEnvelope.Seal(_keys, Space, slot, plain);
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    Session? Open(string slot, string sealedRecord)
+    {
+        var plain = TokenCacheEnvelope.Open(_keys, Space, slot, sealedRecord);
+        if (plain == null) return null;
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(plain) is not System.Text.Json.Nodes.JsonObject doc) return null;
+            DateTimeOffset? expires = doc["x"] is { } x ? DateTimeOffset.FromUnixTimeMilliseconds(x.GetValue<long>()) : null;
+            return new Session
+            {
+                LocalId = doc["l"]?.GetValue<string>() ?? "",
+                Person = doc["p"]?.GetValue<string>() ?? "",
+                Email = doc["e"]?.GetValue<string>() ?? "",
+                IdPSession = doc["i"]?.GetValue<string>() ?? "",
+                ExpiresAt = expires,
+            };
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    /// <summary>Says how many sessions, never whose.</summary>
+    public override string ToString()
+    {
+        lock (_gate) return "MemorySessionIndex(" + _sessions.Count + " sessions)";
     }
 
     public static Session TrackedFrom(string localId, Login? login, string? subjectAttribute, DateTimeOffset? expiresAt)

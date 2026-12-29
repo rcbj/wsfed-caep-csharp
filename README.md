@@ -57,6 +57,8 @@ Build **one `RelyingParty` and one `SignalsReceiver` per process** and share the
 | The back channel | Yes | One `HttpClient` per trust setting, reused for every call, its connections recycled every two minutes. `RefreshMetadata` and the receiver's calls block the calling thread; `RefreshMetadataAsync` does not. |
 | `Login`, `LoginRequest` | No | Values for one sign-in. |
 
+The session index seals each record (AES-256-GCM, a random key held only in memory) under hashed keys and caps a tracked session at 30 days; the replay cache is given a SHA-256 of the issuer and assertion id, never the raw pair. [Session and replay state](docs/token-cache.md) lists every default.
+
 ## Tests
 
 ```bash

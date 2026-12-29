@@ -23,6 +23,10 @@ Omitted or `true` means on. The resolved configuration leaves `SignalsSet` false
 
 **Plain http (#18).** `HttpSend.Send` is the one place every fetch goes through (metadata URL, SSF configuration, JWKS, stream and poll). `RefusePlainHttpOffLoopback` parses with `System.Uri`, as `HttpClient` dials, and refuses plain `http://` to a host that is not loopback (`127.0.0.0/8`, `::1`, `localhost`) before connecting, without resolving a name, naming only the scheme and host[:port]; userinfo is never loopback, and `RefuseUnsafeCharacters` refuses whitespace and control characters first. Redirects are not followed (`AllowAutoRedirect = false`), so the checked URL is the only one dialled. No opt-out. `PlainHttpTests` covers it; `http://0.0.0.0:<port>` reaches a 127.0.0.1 listener on Linux, so an empty backlog proves no connection was opened.
 
+## Session and replay state
+
+`docs/token-cache.md` is the one description (keep it the only list). `TokenCache.cs` is the same file, namespace aside, in the four C# libraries (change it in all of them); `TokenCacheCoreTests.cs` is the same test in all four. Here `MemorySessionIndex` (in `Ssf.cs`) seals each record under a per-index `MemoryCacheKeyProvider` (namespace `wsfed-session-index`), keys it by HMAC of the local id and keeps the person, email and IdP session only as HMACs; a record lives until `SessionNotOnOrAfter` and at most `TokenCacheOptions.AbsoluteLifetime` (30 days). `Token.cs` gives `IReplayCache.CheckAndRecord` `TokenCacheSlots.Sha256(issuer + " " + id)`. The library holds no token, so the session-cache items (key providers for a shared store, idle timeout, refresh) do not apply. `TokenCacheStateTests.cs` covers it.
+
 ## Tests
 
 ```bash
