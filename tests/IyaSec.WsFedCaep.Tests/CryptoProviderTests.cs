@@ -160,17 +160,52 @@ public class CryptoProviderTests
     }
 
     /// <summary>
+    /// The signature check consumes only the element SignedXml resolved: a signature whose
+    /// reference SignedXml would resolve to something else (here an object inside the signature
+    /// that carries the same ID as <c>Id</c>) is refused, although that signature is itself valid.
+    /// </summary>
+    [Fact]
+    public void TheSignatureCheckConsumesOnlyTheElementSignedXmlResolved()
+    {
+        const string id = "_resolved-only";
+        var cert = X509Certificate2.CreateFromPem(StubIdp.IdPCert);
+        using var key = System.Security.Cryptography.RSA.Create();
+        key.ImportFromPem(StubIdp.IdPKey);
+        var signature = ProviderFixtures.SignatureOverAnObject(key, cert, id);
+        var doc = Parse(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"" + id + "\" Version=\"2.0\" IssueInstant=\"2026-12-29T00:00:00Z\">" +
+            "<saml:Issuer>https://idp.test</saml:Issuer>" + signature + "<saml:Subject><saml:NameID>someone</saml:NameID></saml:Subject></saml:Assertion>");
+        var assertion = doc.DocumentElement!;
+        // SignedXml alone accepts it: the reference resolves to the object, whose digest matches.
+        var plain = new System.Security.Cryptography.Xml.SignedXml(doc);
+        plain.LoadXml((XmlElement)assertion.GetElementsByTagName("Signature", "http://www.w3.org/2000/09/xmldsig#")[0]!);
+        Assert.True(plain.CheckSignature(cert.GetRSAPublicKey()!));
+        var err = Assert.Throws<WsFedException>(() => XmlSignature.VerifySigned(assertion, new[] { cert }, "the assertion"));
+        Assert.Equal("signature", err.Code);
+        Assert.Contains("does not verify", err.Message);
+    }
+
+    /// <summary>
+    /// The key rules hold in every provider entry point, not only above them: RS256 with an RSA
+    /// key of 1024 bits neither verifies nor signs, where the same check with 2048 bits does.
+    /// </summary>
+    [Fact]
+    public void TheProvidersApplyTheKeyRulesThemselves() => ProviderFixtures.KeyRulesHold();
+
+    /// <summary>
     /// Base64url segments are decoded strictly (RFC 7515 section 2): a last character whose unused
     /// bits are not zero names the same octets, and is refused for Standard and Iya rows alike.
     /// </summary>
     [Theory]
-    // ES256 is the Standard row: every segment of the RS256 vectors (RSA-3072) is a multiple of four long.
+    // RS256 and ES256 are Standard rows. RS256-2048 is signed here (see Load): every segment of
+    // the RS256 vectors (RSA-3072) is a multiple of four long, so it has no unused bits to alter.
+    [InlineData("RS256-2048")]
     [InlineData("ES256")]
     [InlineData("EdDSA-ed25519")]
     [InlineData("ML-DSA-44")]
     public void Base64UrlSegmentsAreDecodedStrictly(string name)
     {
-        var node = JsonNode.Parse(File.ReadAllText(Path.Combine(Vectors, "jws", name + ".json")))!.AsObject();
+        var node = Load(name);
         var keys = ((IEnumerable<object?>)JsonMaps.Parse(node["jwks"]!.ToJsonString())["keys"]!).Select(key => (Dictionary<string, object?>)key!).ToList();
         var token = (string)node["token"]!;
         Jws.Verify(token, keys);
@@ -189,6 +224,31 @@ public class CryptoProviderTests
             Assert.Contains("not base64url", err.Message);
         }
         Assert.True(tried > 0);
+    }
+
+    /// <summary>
+    /// An interop vector by name, or <c>RS256-2048</c>: an RS256 token signed here with a fresh
+    /// RSA-2048 key, in the vectors' shape. Its 256-octet signature is 342 characters long, so its
+    /// last character has unused bits; so does the 2048-bit modulus in its JWK.
+    /// </summary>
+    static JsonObject Load(string name)
+    {
+        if (name != "RS256-2048") return JsonNode.Parse(File.ReadAllText(Path.Combine(Vectors, "jws", name + ".json")))!.AsObject();
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        var key = rsa.ExportParameters(false);
+        static string B64(byte[] data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var input = B64(System.Text.Encoding.UTF8.GetBytes("{\"alg\":\"RS256\",\"kid\":\"rs-2048\"}")) + "." +
+            B64(System.Text.Encoding.UTF8.GetBytes("{\"iss\":\"https://issuer.example\",\"jti\":\"rs-2048\"}"));
+        var signature = rsa.SignData(System.Text.Encoding.ASCII.GetBytes(input), System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        return new JsonObject
+        {
+            ["alg"] = "RS256",
+            ["token"] = input + "." + B64(signature),
+            ["jwks"] = new JsonObject
+            {
+                ["keys"] = new JsonArray(new JsonObject { ["kty"] = "RSA", ["kid"] = "rs-2048", ["n"] = B64(key.Modulus!), ["e"] = B64(key.Exponent!) }),
+            },
+        };
     }
 
     /// <summary>The segment with its last character's unused low bit set, or null when it has no unused bits.</summary>

@@ -16,7 +16,10 @@ public sealed class SamlSignedXml : SignedXml
     /// <summary>
     /// The element whose <c>ID</c> is <paramref name="idValue"/>, and only when no other element of
     /// the document carries that value as <c>ID</c>, <c>Id</c> or <c>id</c> (SignedXml's own lookup
-    /// tries <c>Id</c> first, so a shadowing element would otherwise be the one digested).
+    /// tries <c>Id</c> first, so a shadowing element would otherwise be the one digested). When this
+    /// returns null SignedXml may still resolve the reference elsewhere (an <c>Id</c> inside the
+    /// signature's own objects), so a caller must check what was resolved: <see cref="XmlSignature.VerifySigned"/>
+    /// consumes only the element SignedXml resolved.
     /// </summary>
     public override XmlElement? GetIdElement(XmlDocument? document, string idValue)
     {
@@ -123,12 +126,17 @@ public static class XmlSignature
         if (certs.Count == 0)
             throw new WsFedException("signature", "no signing certificate is known for the identity provider, so " + what + " cannot be verified");
         var doc = el.OwnerDocument ?? throw new WsFedException("signature", what + " has no document");
-        var checker = new SamlSignedXml(doc);
-        checker.LoadXml(sigEl);
+        // CryptoConfig is process-wide: check that SignedXml will get a description this library relies on.
+        if (!XmlSignatureDescriptions.Usable(method.Uri, AlgorithmTable.Of(AlgorithmTable.XmlSignature, method.Uri) == CryptoProvider.Standard))
+            throw new WsFedException("signature", what + "'s signature uses " + method.Uri + ", and another SignatureDescription is registered for it in this process (CryptoConfig), so it is not checked");
         var verified = false;
         foreach (var cert in certs)
         {
-            if (Checks(checker, method, cert))
+            // The signature check consumes only the element SignedXml resolved: the reference must
+            // resolve to el itself, and to nothing else.
+            var checker = new StrictSignedXml(el, elementId);
+            checker.LoadXml(sigEl);
+            if (Checks(checker, method, cert) && checker.Resolved)
             {
                 verified = true;
                 break;
@@ -141,9 +149,9 @@ public static class XmlSignature
 
     /// <summary>
     /// SignedXml checks the reference digests and then the SignatureValue. RSA goes through its own
-    /// RSA support (with this library's key-size floor); ECDSA, ML-DSA and SLH-DSA go through
-    /// <see cref="SignedInfoDescription"/>, which hands the canonical SignedInfo octets to
-    /// <see cref="SignatureAlgorithms.VerifyXml"/> with the configured certificate.
+    /// RSA support (with this library's key-size floor); ECDSA (P-256 or stronger), ML-DSA and
+    /// SLH-DSA go through <see cref="XmlSignatureDescriptions"/>, with the certificate's ECDsa key
+    /// or its subjectPublicKeyInfo (<see cref="XmlPqKey"/>).
     /// </summary>
     static bool Checks(SignedXml checker, SignatureAlgorithms.XmlMethod method, X509Certificate2 cert)
     {
@@ -155,12 +163,52 @@ public static class XmlSignature
                 if (rsa == null || rsa.KeySize < SignatureAlgorithms.MinRsaBits) return false;
                 return checker.CheckSignature(rsa);
             }
-            using var key = new CertificateKey(cert, method.Uri);
+            if (method.Kind == "ECDSA")
+            {
+                using var ec = cert.GetECDsaPublicKey();
+                if (ec == null || ec.KeySize < 256) return false;
+                return checker.CheckSignature(ec);
+            }
+            using var key = new XmlPqKey(cert.PublicKey.ExportSubjectPublicKeyInfo());
             return checker.CheckSignature(key);
         }
         catch (CryptographicException)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// SignedXml whose Reference resolves to the element being consumed and to nothing else, and
+    /// only when exactly one element of the document carries the ID under any of <c>ID</c>,
+    /// <c>Id</c>, <c>id</c>. <see cref="Resolved"/> says whether it did.
+    /// </summary>
+    sealed class StrictSignedXml : SignedXml
+    {
+        readonly XmlElement target;
+        readonly string id;
+
+        internal bool Resolved { get; private set; }
+
+        internal StrictSignedXml(XmlElement target, string id) : base(target.OwnerDocument!)
+        {
+            this.target = target;
+            this.id = id;
+        }
+
+        public override XmlElement? GetIdElement(XmlDocument? document, string idValue)
+        {
+            if (document == null || !ReferenceEquals(document, target.OwnerDocument) || idValue != id) return null;
+            var carriers = 0;
+            foreach (XmlNode node in document.GetElementsByTagName("*"))
+            {
+                if (node is not XmlElement element) continue;
+                foreach (var name in new[] { "ID", "Id", "id" })
+                    if (element.HasAttribute(name) && element.GetAttribute(name) == id) carriers++;
+            }
+            if (carriers != 1) return null;
+            Resolved = true;
+            return target;
         }
     }
 
@@ -192,17 +240,15 @@ public sealed class CertificateKey : AsymmetricAlgorithm
 }
 
 /// <summary>
-/// The SignatureDescription for the XML Signature methods .NET does not implement (ECDSA with raw
-/// r || s, ML-DSA, SLH-DSA). Its digest passes the canonical SignedInfo octets through unchanged,
-/// because ML-DSA and SLH-DSA sign the octets themselves (pure, empty context) and ECDSA hashes them
-/// in <see cref="SignatureAlgorithms.VerifyXml"/>. Registered with CryptoConfig for those URIs only.
+/// A SignatureDescription over a <see cref="CertificateKey"/> for the XML Signature methods .NET
+/// does not implement (ECDSA with raw r || s, ML-DSA, SLH-DSA). Its digest passes the canonical
+/// SignedInfo octets through unchanged to <see cref="SignatureAlgorithms.VerifyXml"/>. Kept for
+/// callers; <see cref="XmlSignature"/> uses <see cref="XmlSignatureDescriptions"/>, the shape shared
+/// with saml2-sp-csharp, and <see cref="Register"/> registers those.
 /// </summary>
 public sealed class SignedInfoDescription : SignatureDescription
 {
-    static int registered;
-    static readonly object Gate = new();
-
-    /// <summary>The SignatureMethod URIs this description is registered for (the Iya XML Signature rows).</summary>
+    /// <summary>The SignatureMethod URIs the shared descriptions are registered for (the Iya XML Signature rows).</summary>
     public static IReadOnlyList<string> Registered =>
         SignatureAlgorithms.Xml.Where(method => AlgorithmTable.Of(AlgorithmTable.XmlSignature, method.Uri) == CryptoProvider.Iya).Select(method => method.Uri).ToArray();
 
@@ -215,19 +261,12 @@ public sealed class SignedInfoDescription : SignatureDescription
     }
 
     /// <summary>
-    /// Registers the description once, process-wide, before any caller can use it: a second caller
-    /// waits on the lock until the first has registered, rather than seeing the flag set early.
+    /// Registers, once and process-wide, the <see cref="XmlSignatureDescriptions"/> for the Iya rows
+    /// of AlgorithmTable (a Standard SignatureMethod is SignedXml's own). CryptoConfig serves every
+    /// SignedXml in the process, so this turns those methods on for all of them; see
+    /// <see cref="XmlSignatureDescriptions"/>.
     /// </summary>
-    public static void Register()
-    {
-        lock (Gate)
-        {
-            if (registered == 1) return;
-            // Only the Iya rows of AlgorithmTable: a Standard SignatureMethod is SignedXml's own.
-            CryptoConfig.AddAlgorithm(typeof(SignedInfoDescription), Registered.ToArray());
-            registered = 1;
-        }
-    }
+    public static void Register() => XmlSignatureDescriptions.Register(Registered);
 
     public override HashAlgorithm CreateDigest() => new PassThrough();
 
