@@ -8,7 +8,7 @@ using System.Security.Cryptography.X509Certificates;
 using IyaSec.WsFed;
 using Xunit;
 
-namespace IyaSec.WsFedCaep.Tests;
+namespace IyaSec.WsFed.Tests;
 
 /// <summary>
 /// The algorithm table (<see cref="AlgorithmTable"/>): every algorithm the library verifies, signs
@@ -81,7 +81,7 @@ public class CryptoProviderTests
         var cert = X509Certificate2.CreateFromPem(StubIdp.IdPCert);
         XmlElement Assertion(string sibling)
         {
-            var doc = XmlDoc.Parse("<w:Wrapper xmlns:w=\"urn:test\">" + sibling + made.Xml + "</w:Wrapper>", "the test");
+            var doc = Parse("<w:Wrapper xmlns:w=\"urn:test\">" + sibling + made.Xml + "</w:Wrapper>");
             return (XmlElement)doc.DocumentElement!.LastChild!;
         }
         Assert.NotNull(XmlSignature.VerifySigned(Assertion(""), new[] { cert }, "the assertion"));
@@ -133,7 +133,7 @@ public class CryptoProviderTests
                     else if (index < jws.Count + xml.Count)
                     {
                         var (node, valid) = xml[index - jws.Count];
-                        var root = XmlDoc.Parse((string)(node["assertion_xml"] ?? node["response_xml"])!, "the vector").DocumentElement!;
+                        var root = Parse((string)(node["assertion_xml"] ?? node["response_xml"])!).DocumentElement!;
                         var cert = X509Certificate2.CreateFromPem((string)node["certificate_pem"]!);
                         var ok = Accepts(() => XmlSignature.VerifySigned(root, new[] { cert }, "the message"));
                         if (ok != valid) lock (errors) errors.Add("xml " + node["method_uri"] + " " + valid);
@@ -157,6 +157,50 @@ public class CryptoProviderTests
         running.ForEach(thread => thread.Start());
         running.ForEach(thread => Assert.True(thread.Join(TimeSpan.FromMinutes(5)), "a thread did not finish"));
         Assert.Empty(errors);
+    }
+
+    /// <summary>
+    /// Base64url segments are decoded strictly (RFC 7515 section 2): a last character whose unused
+    /// bits are not zero names the same octets, and is refused for Standard and Iya rows alike.
+    /// </summary>
+    [Theory]
+    [InlineData("RS256")]
+    [InlineData("ES256")]
+    [InlineData("EdDSA-ed25519")]
+    [InlineData("ML-DSA-44")]
+    public void Base64UrlSegmentsAreDecodedStrictly(string name)
+    {
+        var node = JsonNode.Parse(File.ReadAllText(Path.Combine(Vectors, "jws", name + ".json")))!.AsObject();
+        var keys = ((IEnumerable<object?>)JsonMaps.Parse(node["jwks"]!.ToJsonString())["keys"]!).Select(key => (Dictionary<string, object?>)key!).ToList();
+        var token = (string)node["token"]!;
+        Jws.Verify(token, keys);
+        var parts = token.Split('.');
+        Assert.NotNull(NonCanonical(parts[2]));
+        for (var index = 0; index < 3; index++)
+        {
+            var altered = NonCanonical(parts[index]);
+            if (altered == null) continue;
+            var copy = (string[])parts.Clone();
+            copy[index] = altered;
+            var err = Assert.Throws<WsFedException>(() => Jws.Verify(string.Join('.', copy), keys));
+            Assert.Equal("signature", err.Code);
+            Assert.Contains("not base64url", err.Message);
+        }
+    }
+
+    /// <summary>The segment with its last character's unused low bit set, or null when it has no unused bits.</summary>
+    internal static string? NonCanonical(string segment)
+    {
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        if (segment.Length % 4 == 0) return null;
+        return segment[..^1] + alphabet[alphabet.IndexOf(segment[^1]) ^ 1];
+    }
+
+    static XmlDocument Parse(string xml)
+    {
+        var doc = new XmlDocument { PreserveWhitespace = true, XmlResolver = null };
+        doc.LoadXml(xml);
+        return doc;
     }
 
     static bool Accepts(Action call)
