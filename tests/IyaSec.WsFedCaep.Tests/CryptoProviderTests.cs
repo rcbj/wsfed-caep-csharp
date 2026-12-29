@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Xml;
+using System.Security.Cryptography.X509Certificates;
+using IyaSec.WsFed;
+using Xunit;
+
+namespace IyaSec.WsFedCaep.Tests;
+
+/// <summary>
+/// The algorithm table (<see cref="AlgorithmTable"/>): every algorithm the library verifies, signs
+/// or decrypts has exactly one row, the Iya rows are the migration checklist, and the providers
+/// share their process-wide registrations safely when Standard and Iya algorithms run at once.
+/// </summary>
+public class CryptoProviderTests
+{
+    static readonly string Vectors = Path.Combine(AppContext.BaseDirectory, "vectors");
+
+    /// <summary>
+    /// The Iya rows, each with what it waits for. Moving one to a standard library is flipping its
+    /// row in AlgorithmTable and deleting its line here; adding one is adding both.
+    /// </summary>
+    static readonly string[] Checklist =
+    {
+        "jws ES256K", "jws EdDSA", "jws Ed25519",
+        "jws ML-DSA-44", "jws ML-DSA-65", "jws ML-DSA-87", "jws SLH-DSA-SHA2-128s", "jws SLH-DSA-SHAKE-128s",
+        "jws ML-DSA-44-ES256", "jws ML-DSA-65-ES256", "jws ML-DSA-65-ES384", "jws ML-DSA-87-ES384",
+        "jws ML-DSA-44-Ed25519", "jws ML-DSA-65-Ed25519", "jws ML-DSA-87-Ed448",
+        "xml-signature http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
+        "xml-signature http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384",
+        "xml-signature http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44",
+        "xml-signature http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65",
+        "xml-signature http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87",
+        "xml-signature http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s",
+        "xml-key-transport http://www.w3.org/2009/xmlenc11#rsa-oaep",
+        "xml-key-transport http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
+        "xml-key-transport http://www.w3.org/2026/08/xmldsig-more#ml-kem-512",
+        "xml-key-transport http://www.w3.org/2026/08/xmldsig-more#ml-kem-768",
+        "xml-key-transport http://www.w3.org/2026/08/xmldsig-more#ml-kem-1024",
+        "xml-key-agreement http://www.w3.org/2009/xmlenc11#ECDH-ES",
+        "xml-key-wrap http://www.w3.org/2001/04/xmlenc#kw-aes128",
+        "xml-key-wrap http://www.w3.org/2001/04/xmlenc#kw-aes192",
+        "xml-key-wrap http://www.w3.org/2001/04/xmlenc#kw-aes256",
+        "xml-content http://www.w3.org/2009/xmlenc11#aes128-gcm",
+        "xml-content http://www.w3.org/2009/xmlenc11#aes192-gcm",
+        "xml-content http://www.w3.org/2009/xmlenc11#aes256-gcm",
+        "xml-content http://www.w3.org/2001/04/xmlenc#aes128-cbc",
+        "xml-content http://www.w3.org/2001/04/xmlenc#aes192-cbc",
+        "xml-content http://www.w3.org/2001/04/xmlenc#aes256-cbc",
+    };
+
+    [Fact]
+    public void TheIyaRowsAreTheMigrationChecklistAndEachSaysWhatItWaitsFor()
+    {
+        var iya = AlgorithmTable.Rows.Where(row => row.Provider == CryptoProvider.Iya).ToList();
+        Assert.Equal(Checklist.OrderBy(x => x, StringComparer.Ordinal), iya.Select(row => row.Kind + " " + row.Id).OrderBy(x => x, StringComparer.Ordinal));
+        Assert.All(iya, row => Assert.False(string.IsNullOrWhiteSpace(row.MovesWhen), row.Id + " says nothing about what it waits for"));
+        Assert.All(AlgorithmTable.Rows.Where(row => row.Provider == CryptoProvider.Standard), row => Assert.Null(row.MovesWhen));
+        Assert.Equal(AlgorithmTable.Rows.Count, AlgorithmTable.Rows.Select(row => (row.Kind, row.Id)).Distinct().Count());
+    }
+
+    [Fact]
+    public void EveryAlgorithmTheLibraryUsesHasARow()
+    {
+        Assert.All(SignatureAlgorithms.Jws, alg => Assert.True(AlgorithmTable.Has(AlgorithmTable.Jws, alg), alg));
+        Assert.All(SignatureAlgorithms.Xml, method => Assert.True(AlgorithmTable.Has(AlgorithmTable.XmlSignature, method.Uri), method.Uri));
+        Assert.All(XmlDecryption.GcmCiphers.Concat(XmlDecryption.CbcCiphers), uri => Assert.True(AlgorithmTable.Has(AlgorithmTable.XmlContent, uri), uri));
+        // Only the Iya XML Signature methods get SignedInfoDescription; a Standard one is SignedXml's.
+        Assert.All(SignedInfoDescription.Registered, uri => Assert.Equal(CryptoProvider.Iya, AlgorithmTable.Of(AlgorithmTable.XmlSignature, uri)));
+        Assert.All(AlgorithmTable.Rows.Where(row => row.Kind == AlgorithmTable.XmlSignature && row.Provider == CryptoProvider.Iya),
+            row => Assert.Contains(row.Id, SignedInfoDescription.Registered));
+    }
+
+    [Fact]
+    public void AnIdThatAnotherElementAlsoCarriesUnderAnyNameIsRefused()
+    {
+        var made = StubIdp.SignedAssertion();
+        var cert = X509Certificate2.CreateFromPem(StubIdp.IdPCert);
+        XmlElement Assertion(string sibling)
+        {
+            var doc = XmlDoc.Parse("<w:Wrapper xmlns:w=\"urn:test\">" + sibling + made.Xml + "</w:Wrapper>", "the test");
+            return (XmlElement)doc.DocumentElement!.LastChild!;
+        }
+        Assert.NotNull(XmlSignature.VerifySigned(Assertion(""), new[] { cert }, "the assertion"));
+        foreach (var name in new[] { "Id", "id", "ID" })
+        {
+            var err = Assert.Throws<WsFedException>(() => XmlSignature.VerifySigned(Assertion("<w:Other " + name + "=\"" + made.Id + "\"/>"), new[] { cert }, "the assertion"));
+            Assert.Equal("signature", err.Code);
+            Assert.Contains("does not verify", err.Message);
+        }
+    }
+
+    /// <summary>
+    /// SignedXml's CryptoConfig registrations and Microsoft.IdentityModel's factory are process-wide:
+    /// many threads, released together, verify JWS and XML signatures of Standard and Iya rows and
+    /// decrypt, each getting its own verdict.
+    /// </summary>
+    [Fact]
+    public void StandardAndIyaAlgorithmsRunTogether()
+    {
+        var jws = new[] { "RS256", "PS256", "ES256", "ES512", "ES256K", "EdDSA-ed25519", "EdDSA-ed448", "ML-DSA-44", "SLH-DSA-SHA2-128s", "ML-DSA-44-ES256-draft07" }
+            .SelectMany(name => new[] { (name + ".json", true), (name + "--sig-flipped.json", false) })
+            .Select(item => (Node: JsonNode.Parse(File.ReadAllText(Path.Combine(Vectors, "jws", item.Item1)))!.AsObject(), Valid: item.Item2))
+            .ToList();
+        var xml = new[] { "rsa-sha256", "rsa-sha512", "ecdsa-sha256", "ml-dsa-44", "slh-dsa-sha2-128s" }
+            .SelectMany(name => new[] { (name + ".json", true), (name + "--tampered.json", false) })
+            .Select(item => (Node: JsonNode.Parse(File.ReadAllText(Path.Combine(Vectors, "xml", item.Item1)))!.AsObject(), Valid: item.Item2))
+            .ToList();
+        var enc = Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "outbound", "xmlenc"), "*.json")
+            .Select(file => JsonDocument.Parse(File.ReadAllText(file)).RootElement.Clone()).ToList();
+        var work = jws.Count + xml.Count + enc.Count;
+        const int threads = 12;
+        using var barrier = new Barrier(threads);
+        var errors = new List<string>();
+        var running = Enumerable.Range(0, threads).Select(t => new Thread(() =>
+        {
+            barrier.SignalAndWait();
+            for (var step = 0; step < work; step++)
+            {
+                var index = (step + t * 7) % work;
+                try
+                {
+                    if (index < jws.Count)
+                    {
+                        var (node, valid) = jws[index];
+                        var keys = ((IEnumerable<object?>)JsonMaps.Parse(node["jwks"]!.ToJsonString())["keys"]!).Select(key => (Dictionary<string, object?>)key!).ToList();
+                        var ok = Accepts(() => Jws.Verify((string)node["token"]!, keys));
+                        if (ok != valid) lock (errors) errors.Add("jws " + node["alg"] + " " + valid);
+                    }
+                    else if (index < jws.Count + xml.Count)
+                    {
+                        var (node, valid) = xml[index - jws.Count];
+                        var root = XmlDoc.Parse((string)(node["assertion_xml"] ?? node["response_xml"])!, "the vector").DocumentElement!;
+                        var cert = X509Certificate2.CreateFromPem((string)node["certificate_pem"]!);
+                        var ok = Accepts(() => XmlSignature.VerifySigned(root, new[] { cert }, "the message"));
+                        if (ok != valid) lock (errors) errors.Add("xml " + node["method_uri"] + " " + valid);
+                    }
+                    else
+                    {
+                        var vector = enc[index - jws.Count - xml.Count];
+                        var doc = new XmlDocument { PreserveWhitespace = true };
+                        doc.LoadXml(vector.GetProperty("encrypted_xml").GetString()!);
+                        var key = XmlDecryptionKey.FromPem(vector.GetProperty("recipient_private_key_pem").GetString()!);
+                        if (XmlDecryption.DecryptElement(doc.DocumentElement!, key, false) != vector.GetProperty("plaintext_xml").GetString())
+                            lock (errors) errors.Add("xmlenc " + vector.GetProperty("cipher").GetString());
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lock (errors) errors.Add(index + ": " + ex.Message);
+                }
+            }
+        }) { IsBackground = true }).ToList();
+        running.ForEach(thread => thread.Start());
+        running.ForEach(thread => Assert.True(thread.Join(TimeSpan.FromMinutes(5)), "a thread did not finish"));
+        Assert.Empty(errors);
+    }
+
+    static bool Accepts(Action call)
+    {
+        try
+        {
+            call();
+            return true;
+        }
+        catch (WsFedException ex) when (ex.Code == "signature")
+        {
+            return false;
+        }
+    }
+}

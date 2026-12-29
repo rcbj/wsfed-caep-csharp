@@ -13,9 +13,22 @@ public sealed class SamlSignedXml : SignedXml
 {
     public SamlSignedXml(XmlDocument document) : base(document) { }
 
+    /// <summary>
+    /// The element whose <c>ID</c> is <paramref name="idValue"/>, and only when no other element of
+    /// the document carries that value as <c>ID</c>, <c>Id</c> or <c>id</c> (SignedXml's own lookup
+    /// tries <c>Id</c> first, so a shadowing element would otherwise be the one digested).
+    /// </summary>
     public override XmlElement? GetIdElement(XmlDocument? document, string idValue)
     {
         if (document?.DocumentElement == null || string.IsNullOrEmpty(idValue)) return null;
+        var carriers = 0;
+        foreach (XmlNode node in document.GetElementsByTagName("*"))
+        {
+            if (node is not XmlElement element) continue;
+            foreach (var name in new[] { "ID", "Id", "id" })
+                if (element.HasAttribute(name) && element.GetAttribute(name) == idValue) carriers++;
+        }
+        if (carriers != 1) return null;
         return XmlDoc.FindId(document.DocumentElement, idValue);
     }
 }
@@ -24,14 +37,7 @@ public static class XmlSignature
 {
     static XmlSignature() => SignedInfoDescription.Register();
 
-    static readonly Dictionary<string, bool> DigestAlgs = new(StringComparer.Ordinal)
-    {
-        ["http://www.w3.org/2001/04/xmlenc#sha256"] = true,
-        ["http://www.w3.org/2001/04/xmldsig-more#sha384"] = true,
-        ["http://www.w3.org/2001/04/xmlenc#sha512"] = true,
-    };
-
-    static bool IsC14N(string alg) => alg is Names.ExcC14N or Names.ExcC14NComments or Names.C14N10 or Names.C14N10Comments;
+    static bool IsC14N(string alg) => AlgorithmTable.Has(AlgorithmTable.XmlCanonicalization, alg);
 
     static bool IsTransform(string alg) => alg == Names.Enveloped || IsC14N(alg);
 
@@ -96,7 +102,7 @@ public static class XmlSignature
             throw new WsFedException("signature", what + "'s signature refers to " + shown + ", not to " + what + " itself (#" + elementId + ")");
         }
         var digestAlg = AlgorithmOf(refs[0], "DigestMethod");
-        if (!DigestAlgs.ContainsKey(digestAlg))
+        if (!AlgorithmTable.Has(AlgorithmTable.XmlDigest, digestAlg))
         {
             var shown = digestAlg == "" ? "(none)" : digestAlg;
             throw new WsFedException("signature", what + "'s signature digests with " + shown + ", which is refused");
@@ -194,6 +200,11 @@ public sealed class CertificateKey : AsymmetricAlgorithm
 public sealed class SignedInfoDescription : SignatureDescription
 {
     static int registered;
+    static readonly object Gate = new();
+
+    /// <summary>The SignatureMethod URIs this description is registered for (the Iya XML Signature rows).</summary>
+    public static IReadOnlyList<string> Registered =>
+        SignatureAlgorithms.Xml.Where(method => AlgorithmTable.Of(AlgorithmTable.XmlSignature, method.Uri) == CryptoProvider.Iya).Select(method => method.Uri).ToArray();
 
     public SignedInfoDescription()
     {
@@ -203,11 +214,19 @@ public sealed class SignedInfoDescription : SignatureDescription
         DeformatterAlgorithm = typeof(Deformatter).AssemblyQualifiedName;
     }
 
+    /// <summary>
+    /// Registers the description once, process-wide, before any caller can use it: a second caller
+    /// waits on the lock until the first has registered, rather than seeing the flag set early.
+    /// </summary>
     public static void Register()
     {
-        if (Interlocked.Exchange(ref registered, 1) == 1) return;
-        var uris = SignatureAlgorithms.Xml.Where(method => method.Kind != "RSA").Select(method => method.Uri).ToArray();
-        CryptoConfig.AddAlgorithm(typeof(SignedInfoDescription), uris);
+        lock (Gate)
+        {
+            if (registered == 1) return;
+            // Only the Iya rows of AlgorithmTable: a Standard SignatureMethod is SignedXml's own.
+            CryptoConfig.AddAlgorithm(typeof(SignedInfoDescription), Registered.ToArray());
+            registered = 1;
+        }
     }
 
     public override HashAlgorithm CreateDigest() => new PassThrough();

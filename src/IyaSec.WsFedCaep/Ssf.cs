@@ -319,18 +319,16 @@ public static class Jws
             var suffix = kid == "" ? "" : " with kid " + kid;
             throw new WsFedException("signature", "the transmitter publishes no " + kty + " signing key" + suffix);
         }
-        var data = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
         var signature = B64(parts[2], "signature");
-        foreach (var jwk in candidates)
-        {
-            if (VerifyOne(jwk, alg, data, signature)) return (header, payload);
-        }
+        // The key rules stay here, above both providers; JsonWebTokenHandler then parses and
+        // verifies the token with the keys that pass them (JoseProviders, AlgorithmTable).
+        var fitting = candidates
+            .Select(jwk => (Func<string, string?>)(name => jwk.GetValueOrDefault(name) as string))
+            .Where(member => SignatureAlgorithms.JwkFits(alg, member, signature))
+            .ToList();
+        if (JoseProviders.VerifyCompact(token, alg, fitting) >= 0) return (header, payload);
         throw new WsFedException("signature", "the SET's signature does not verify against the transmitter's keys");
     }
-
-    /// <summary>One published key against the signature, by every algorithm in <see cref="SignatureAlgorithms.Jws"/>.</summary>
-    static bool VerifyOne(Dictionary<string, object?> jwk, string alg, byte[] data, byte[] signature) =>
-        SignatureAlgorithms.VerifyJws(alg, name => jwk.GetValueOrDefault(name) as string, data, signature);
 
     static byte[] B64(string value, string what)
     {
