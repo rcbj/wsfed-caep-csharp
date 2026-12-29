@@ -6,7 +6,7 @@ using System.Reflection;
 using IyaSec.WsFed;
 using Xunit;
 
-namespace IyaSec.WsFedCaep.Tests;
+namespace IyaSec.WsFed.Tests;
 
 /// <summary>
 /// The relying party's own state (docs/token-cache.md): the session index sealed under hashed
