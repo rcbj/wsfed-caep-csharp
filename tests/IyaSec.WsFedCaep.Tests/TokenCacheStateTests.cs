@@ -18,6 +18,13 @@ public class TokenCacheStateTests
     static IDictionary Held(MemorySessionIndex index) =>
         (IDictionary)typeof(MemorySessionIndex).GetField("_sessions", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(index)!;
 
+    // What the index test stores, each of which must appear nowhere it keeps.
+    static readonly string[] Plain =
+    {
+        "local-alice-1", "local-alice-2", "local-bob", "urn:uuid:alice", "urn:uuid:bob",
+        "alice@example.com", "bob@example.com", "idp-alice-1", "idp-alice-2", "idp-bob",
+    };
+
     [Fact]
     public void TheSessionIndexIsSealedUnderHashedKeysAndStillFindsEverySession()
     {
@@ -27,14 +34,16 @@ public class TokenCacheStateTests
         index.Add(new Session { LocalId = "local-bob", Person = "urn:uuid:bob", Email = "bob@example.com", IdPSession = "idp-bob" });
         foreach (DictionaryEntry entry in Held(index))
         {
-            Assert.DoesNotContain("local", (string)entry.Key);
+            foreach (var plain in Plain) Assert.DoesNotContain(plain, (string)entry.Key, StringComparison.OrdinalIgnoreCase);
             foreach (var field in entry.Value!.GetType().GetFields())
             {
                 var text = Convert.ToString(field.GetValue(entry.Value)) ?? "";
-                Assert.DoesNotContain("alice", text, StringComparison.OrdinalIgnoreCase);
-                Assert.DoesNotContain("bob", text);
-                Assert.DoesNotContain("idp-", text);
-                Assert.DoesNotContain("local-", text);
+                // Each whole identifier stored, never a short piece of one:
+                // the hashes and the ciphertext are random base64url, which
+                // holds a three-letter run such as "bob" in about one run in
+                // three hundred.
+                foreach (var plain in Plain)
+                    Assert.DoesNotContain(plain, text, StringComparison.OrdinalIgnoreCase);
             }
         }
         Assert.Equal(new[] { "local-alice-1", "local-alice-2" }, index.ByPerson("urn:uuid:alice").OrderBy(x => x, StringComparer.Ordinal));
@@ -316,6 +325,11 @@ public class TokenCacheStateTests
         var ended = new List<string>();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-a1", SsfTests.LoginOf("alice", "IDP-A1"));
@@ -345,6 +359,11 @@ public class TokenCacheStateTests
         var ended = new List<string>();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-d1", SsfTests.LoginOf("dora", "IDP-D1"));
@@ -384,6 +403,11 @@ public class TokenCacheStateTests
             throw new InvalidOperationException("the application failed");
         }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-f1", SsfTests.LoginOf("fred", "IDP-F1"));
@@ -409,6 +433,11 @@ public class TokenCacheStateTests
         var ended = new List<string>();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-p1", SsfTests.LoginOf("pia", "IDP-P1"));
@@ -433,6 +462,11 @@ public class TokenCacheStateTests
         var log = new SsfTests.MemLog();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = log });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-r1", SsfTests.LoginOf("rhea", "IDP-R1"));
@@ -490,6 +524,11 @@ public class TokenCacheStateTests
         var log = new SsfTests.MemLog();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = log });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-w1", SsfTests.LoginOf("wren", "IDP-W1"));
@@ -519,6 +558,11 @@ public class TokenCacheStateTests
         var log = new SsfTests.MemLog();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = log });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             // Both signed in ten minutes ago; the event was issued five minutes ago.
@@ -551,6 +595,11 @@ public class TokenCacheStateTests
         var ended = new List<string>();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-f1", SsfTests.LoginOf("fern", "IDP-F1"));
@@ -573,6 +622,11 @@ public class TokenCacheStateTests
         var ended = new List<string>();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-g1", SsfTests.LoginOf("gale", "IDP-G1"));
@@ -615,6 +669,11 @@ public class TokenCacheStateTests
         var ended = new List<string>();
         var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             receiver.Track("L-g1", SsfTests.LoginOf("gil", "IDP-G1"));

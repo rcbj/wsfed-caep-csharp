@@ -269,6 +269,11 @@ public class ConcurrencyTests
         var ended = new List<string>();
         var receiver = Receiver(stub, (ids, _) => { lock (ended) ended.AddRange(ids); });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             Together(Users, k =>
