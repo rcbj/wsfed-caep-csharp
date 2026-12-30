@@ -230,11 +230,17 @@ public class ConcurrencyTests
                 peers.AddOrUpdate(ctx.Request.RemoteEndPoint.ToString(), 1, (_, n) => n + 1);
                 new Thread(() =>
                 {
-                    var bytes = Encoding.UTF8.GetBytes(metadata);
-                    ctx.Response.ContentType = "application/samlmetadata+xml";
-                    ctx.Response.ContentLength64 = bytes.Length;
-                    ctx.Response.OutputStream.Write(bytes);
-                    ctx.Response.Close();
+                    // An exception on a thread of its own would end the test
+                    // host: a client that went away mid-answer is aborted.
+                    try
+                    {
+                        var bytes = Encoding.UTF8.GetBytes(metadata);
+                        ctx.Response.ContentType = "application/samlmetadata+xml";
+                        ctx.Response.ContentLength64 = bytes.Length;
+                        ctx.Response.OutputStream.Write(bytes);
+                        ctx.Response.Close();
+                    }
+                    catch { try { ctx.Response.Abort(); } catch { } }
                 }) { IsBackground = true }.Start();
             }
         }) { IsBackground = true }.Start();
