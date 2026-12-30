@@ -136,7 +136,7 @@ public sealed class Session
 /// (30 days by default, <c>0</c> for no cap), checked at read: set that cap to at least the
 /// application's own session lifetime, or a session without <c>SessionNotOnOrAfter</c> stops being
 /// found by a Shared Signals event while the application still honours it. A record that expires
-/// or that the bound drops (the oldest added first) is raised on <see cref="Dropped"/>, which the
+/// or that the bound drops (an expired one first, otherwise the oldest added) is raised on <see cref="Dropped"/>, which the
 /// receiver turns into a Remove Subject as untracking does. <see cref="Add"/> keeps a sealed copy,
 /// never the caller's <see cref="Session"/>.
 /// </summary>
@@ -158,6 +158,14 @@ public sealed class MemorySessionIndex
     // The order sessions were added in: the bound drops the head, and a
     // removal unlinks its node, both in constant time.
     readonly LinkedList<string> _order = new();
+    // The sessions with an expiry, earliest first (an item whose session has
+    // gone or changed is stale and skipped): the bound drops an expired
+    // session before a live one.
+    readonly PriorityQueue<(string Slot, long Until), long> _expiring = new();
+    // How many sessions each hashed person and hashed address has, so "has
+    // this person another session?" costs nothing.
+    readonly Dictionary<string, int> _people = new(StringComparer.Ordinal);
+    readonly Dictionary<string, int> _emails = new(StringComparer.Ordinal);
     readonly int _max;
     readonly TokenCacheOptions _options;
     readonly MemoryCacheKeyProvider _keys = new();
@@ -204,19 +212,81 @@ public sealed class MemorySessionIndex
             if (_sessions.TryGetValue(slot, out var previous))
             {
                 held.Node = previous.Node;
+                Count(previous, -1);
             }
             else
             {
-                while (_sessions.Count >= _max && _order.First is { } oldest)
+                while (_sessions.Count >= _max && Victim(now) is { } victim)
                 {
-                    if (_sessions.TryGetValue(oldest.Value, out var gone)) dropped.Add((oldest.Value, gone.Sealed));
-                    Drop(oldest.Value);
+                    if (_sessions.TryGetValue(victim, out var gone)) dropped.Add((victim, gone.Sealed));
+                    Drop(victim);
                 }
                 held.Node = _order.AddLast(slot);
             }
             _sessions[slot] = held;
+            Count(held, 1);
+            if (until != long.MaxValue) _expiring.Enqueue((slot, until), until);
+            if (_expiring.Count > 2 * _sessions.Count + 1024) Reindex();
         }
         Raise(dropped);
+    }
+
+    // What the bound drops: the session that expired first, when one has;
+    // otherwise the oldest added. Under _gate.
+    string? Victim(long now)
+    {
+        while (_expiring.TryPeek(out var item, out _))
+        {
+            if (!_sessions.TryGetValue(item.Slot, out var held) || held.Until != item.Until)
+            {
+                _expiring.Dequeue();
+                continue;
+            }
+            if (item.Until <= now)
+            {
+                _expiring.Dequeue();
+                return item.Slot;
+            }
+            break;
+        }
+        return _order.First?.Value;
+    }
+
+    void Reindex()
+    {
+        _expiring.Clear();
+        foreach (var (slot, held) in _sessions)
+        {
+            if (held.Until != long.MaxValue) _expiring.Enqueue((slot, held.Until), held.Until);
+        }
+    }
+
+    void Count(Held held, int by)
+    {
+        Bump(_people, held.Person, by);
+        Bump(_emails, held.Email, by);
+    }
+
+    static void Bump(Dictionary<string, int> counts, string key, int by)
+    {
+        if (key.Length == 0) return;
+        var next = counts.GetValueOrDefault(key) + by;
+        if (next <= 0) counts.Remove(key);
+        else counts[key] = next;
+    }
+
+    /// <summary>Whether the index holds a session of this person (an expired one not yet dropped counts).</summary>
+    internal bool HoldsPerson(string person)
+    {
+        var key = Hash("p\0" + person);
+        lock (_gate) return _people.ContainsKey(key);
+    }
+
+    /// <summary>Whether the index holds a session for this address (an expired one not yet dropped counts).</summary>
+    internal bool HoldsEmail(string email)
+    {
+        var key = Hash("e\0" + email.ToLowerInvariant());
+        lock (_gate) return _emails.ContainsKey(key);
     }
 
     public void Remove(string localId)
@@ -310,6 +380,7 @@ public sealed class MemorySessionIndex
     {
         if (!_sessions.Remove(slot, out var held)) return;
         if (held.Node != null) _order.Remove(held.Node);
+        Count(held, -1);
     }
 
     void Raise(List<(string Slot, string Sealed)> dropped)
@@ -628,8 +699,17 @@ public sealed class SignalsReceiver
     public void Track(string localId, Login? login, DateTimeOffset? expiresAt = null)
     {
         var session = MemorySessionIndex.TrackedFrom(localId, login, _subjectAttribute, expiresAt);
-        _index.Add(session);
-        SubjectCall(true, session);
+        // The add and its Add Subject call, and a removal and its decision to
+        // send Remove Subject, are one step each under _trackGate, and the
+        // calls leave in the order they were queued: a Remove decided while
+        // this person had no session is never sent after the Add of a session
+        // tracked meanwhile.
+        lock (_trackGate)
+        {
+            _index.Add(session);
+            QueueSubject(true, session);
+        }
+        SendSubjectCalls();
     }
 
     public void Untrack(string localId) => Forget(localId);
@@ -828,6 +908,7 @@ public sealed class SignalsReceiver
 
     public bool PollOnce()
     {
+        SendSubjectCalls();
         Flight current;
         var owner = false;
         lock (_pollGate)
@@ -977,14 +1058,15 @@ public sealed class SignalsReceiver
             if (payload.GetValueOrDefault("txn") is string txn) evt.Txn = txn;
             if (ends)
             {
+                // The library's own removals first, so the sessions end
+                // whatever the application's callback does; a callback that
+                // throws is logged, and the SET is still acknowledged.
+                foreach (var localId in sessions) Forget(localId);
                 try { _onEnd(sessions, evt); }
                 catch (Exception ex)
                 {
-                    _log.Error("ssf: onEndSessions threw for " + pair.Key + " (SET " + jti + " is still acknowledged): " + ex.Message);
-                    evt.Ended = false;
+                    _log.Error("ssf: onEndSessions threw for " + pair.Key + " (the sessions are ended and SET " + jti + " is still acknowledged): " + ex.Message);
                 }
-                if (evt.Ended)
-                    foreach (var localId in sessions) Forget(localId);
             }
             List<SignalHandler> handlers;
             lock (_gate)
@@ -1007,13 +1089,14 @@ public sealed class SignalsReceiver
     List<string> SessionsFor(string eventType, Dictionary<string, string> subject)
     {
         if (eventType == Events.Catalog["verification"] || eventType == Events.Catalog["stream_updated"]) return new List<string>();
-        if (subject.TryGetValue("idp_session", out var idp) && idp != "")
-        {
-            var found = _index.ByIdPSession(idp);
-            if (found.Count > 0 || eventType == Events.Catalog["session_revoked"]) return found;
-        }
+        // Only a session-revoked narrows to the session the subject names; an
+        // account-wide event ends every session of the person, even when its
+        // subject also names one session.
+        var idp = subject.TryGetValue("idp_session", out var named) ? named : "";
+        if (idp != "" && eventType == Events.Catalog["session_revoked"]) return _index.ByIdPSession(idp);
         if (subject.TryGetValue("person", out var person) && person != "") return _index.ByPerson(person);
         if (subject.TryGetValue("email", out var email) && email != "") return _index.ByEmail(email);
+        if (idp != "") return _index.ByIdPSession(idp);
         return new List<string>();
     }
 
@@ -1139,16 +1222,64 @@ public sealed class SignalsReceiver
 
     void Forget(string localId)
     {
-        var session = _index.Take(localId);
-        if (session != null) SubjectsGone(session);
+        lock (_trackGate)
+        {
+            var session = _index.Take(localId);
+            if (session != null) SubjectsGone(session);
+        }
+        SendSubjectCalls();
     }
 
+    // Also what the index's Dropped raises, on whichever thread made the
+    // lookup that found a session expired: it only queues, and the call is
+    // sent at the next poll, Track or Untrack, never over HTTP on that thread.
     void SubjectsGone(Session session)
     {
-        var others = session.Person != "" ? _index.ByPerson(session.Person)
-            : session.Email != "" ? _index.ByEmail(session.Email)
-            : new List<string>();
-        if (others.Count == 0) SubjectCall(false, session);
+        lock (_trackGate)
+        {
+            var others = session.Person != "" ? _index.HoldsPerson(session.Person)
+                : session.Email != "" && _index.HoldsEmail(session.Email);
+            if (!others) QueueSubject(false, session);
+        }
+    }
+
+    const int MaxSubjectCalls = 1000;
+    readonly object _trackGate = new();
+    readonly object _subjectLock = new();
+    readonly object _sendGate = new();
+    readonly List<(bool Add, Session Session)> _subjectCalls = new();
+
+    void QueueSubject(bool add, Session session)
+    {
+        if (!_addSubjects) return;
+        lock (_subjectLock)
+        {
+            if (_subjectCalls.Count >= MaxSubjectCalls)
+            {
+                _subjectCalls.RemoveAt(0);
+                _log.Warn("ssf: too many Add/Remove Subject calls waiting for the transmitter; dropped the oldest");
+            }
+            _subjectCalls.Add((add, session));
+        }
+    }
+
+    // One sender at a time, so the calls leave in the order they were queued.
+    void SendSubjectCalls()
+    {
+        lock (_sendGate)
+        {
+            while (true)
+            {
+                (bool Add, Session Session) next;
+                lock (_subjectLock)
+                {
+                    if (_subjectCalls.Count == 0) return;
+                    next = _subjectCalls[0];
+                    _subjectCalls.RemoveAt(0);
+                }
+                SubjectCall(next.Add, next.Session);
+            }
+        }
     }
 
     void SubjectCall(bool add, Session session)

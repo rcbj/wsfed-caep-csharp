@@ -96,6 +96,7 @@ public class TokenCacheStateTests
             ["allowUnsolicited"] = true,
         };
         var rp = RelyingParty.Create(cfg, Path.GetTempPath(), store);
+        rp.LegacyReplayKeys = false;
         var body = "wa=wsignin1.0&wresult=" + Uri.EscapeDataString(result);
         var login = rp.HandleReply(new ReplyRequest { Method = "POST", Url = "/wsfed", Body = body }, null);
         var key = Assert.Single(store.Seen);
@@ -103,6 +104,22 @@ public class TokenCacheStateTests
         Assert.Equal(TokenCacheSlots.Sha256(login.Issuer + " " + login.AssertionId), key);
         var again = Assert.Throws<WsFedException>(() => rp.HandleReply(new ReplyRequest { Method = "POST", Url = "/wsfed", Body = body }, null));
         Assert.Equal("replay", again.Code);
+        // On by default: during a rolling upgrade an assertion that a process
+        // of an earlier version accepted (under the raw key) is still a replay,
+        // and this version records the raw key too.
+        var probe = new Recording();
+        var current = RelyingParty.Create(cfg, Path.GetTempPath(), probe);
+        Assert.True(current.LegacyReplayKeys);
+        var second = StubIdp.WResult(new WResultOptions { Token = StubIdp.SignedAssertion(new AssertionOptions { NameId = "legacy-user" }).Xml, TokenSet = true });
+        var secondBody = "wa=wsignin1.0&wresult=" + Uri.EscapeDataString(second);
+        var accepted = current.HandleReply(new ReplyRequest { Method = "POST", Url = "/wsfed", Body = secondBody }, null);
+        var raw = accepted.Issuer + " " + accepted.AssertionId;
+        Assert.Equal(new[] { TokenCacheSlots.Sha256(raw), raw }, probe.Seen);
+        var shared = new MemoryReplayCache();
+        shared.CheckAndRecord(raw, DateTimeOffset.UtcNow.AddMinutes(10));
+        var upgraded = RelyingParty.Create(cfg, Path.GetTempPath(), shared);
+        var replayed = Assert.Throws<WsFedException>(() => upgraded.HandleReply(new ReplyRequest { Method = "POST", Url = "/wsfed", Body = secondBody }, null));
+        Assert.Equal("replay", replayed.Code);
     }
 
     [Fact]
@@ -122,6 +139,10 @@ public class TokenCacheStateTests
             Assert.False(receiver.IsTracked("L-erin"));
             Assert.DoesNotContain((false, "urn:uuid:erin"), stub.SubjectCalls);
             Assert.Empty(index.ByPerson("urn:uuid:erin"));
+            // Queued, not sent over HTTP on the thread of the lookup: the next
+            // poll sends it.
+            Assert.DoesNotContain((false, "urn:uuid:erin"), stub.SubjectCalls);
+            receiver.PollOnce();
             Assert.Contains((false, "urn:uuid:erin"), stub.SubjectCalls);
             // A later Untrack finds nothing and sends nothing twice.
             receiver.Untrack("L-erin");
@@ -147,6 +168,85 @@ public class TokenCacheStateTests
         finally
         {
             second.Stop();
+        }
+    }
+
+    [Fact]
+    public void TheBoundDropsAnExpiredSessionBeforeALiveOne()
+    {
+        var index = new MemorySessionIndex(2);
+        var dropped = new List<string>();
+        index.Dropped += session => dropped.Add(session.LocalId);
+        index.Add(new Session { LocalId = "live", Person = "p" });
+        index.Add(new Session { LocalId = "brief", Person = "q", ExpiresAt = DateTimeOffset.UtcNow.AddMilliseconds(50) });
+        Thread.Sleep(100);
+        index.Add(new Session { LocalId = "new", Person = "r" });
+        Assert.Equal(new[] { "brief" }, dropped);
+        Assert.True(index.Contains("live"));
+        Assert.True(index.Contains("new"));
+    }
+
+    [Fact]
+    public void DroppingOneSessionSendsNothingWhileThePersonHasAnother()
+    {
+        using var stub = new SsfTests.Stub { PublishSubjects = true };
+        var index = new MemorySessionIndex();
+        var receiver = new SignalsReceiver(stub.Url, (_, _) => { }, new ReceiverOptions { PollIntervalMs = 60000, Index = index, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-ivy1", SsfTests.LoginOf("ivy", "IDP-I1"), DateTimeOffset.UtcNow.AddMilliseconds(300));
+            receiver.Track("L-ivy2", SsfTests.LoginOf("ivy", "IDP-I2"));
+            Thread.Sleep(400);
+            // L-ivy1 has expired and is dropped at this lookup; L-ivy2 is live.
+            Assert.Single(index.ByPerson("urn:uuid:ivy"));
+            receiver.PollOnce();
+            Assert.DoesNotContain((false, "urn:uuid:ivy"), stub.SubjectCalls);
+            receiver.Untrack("L-ivy2");
+            Assert.Contains((false, "urn:uuid:ivy"), stub.SubjectCalls);
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void Concurrency_a_remove_subject_is_never_sent_after_the_add_of_a_live_session()
+    {
+        using var stub = new SsfTests.Stub { PublishSubjects = true };
+        var receiver = new SignalsReceiver(stub.Url, (_, _) => { }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            for (var round = 0; round < 50; round++)
+            {
+                var person = "jo" + round;
+                receiver.Track("L-" + round + "-1", SsfTests.LoginOf(person, "IDP-J1"));
+                using var barrier = new Barrier(2);
+                var untrack = new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    receiver.Untrack("L-" + round + "-1");
+                });
+                var track = new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    receiver.Track("L-" + round + "-2", SsfTests.LoginOf(person, "IDP-J2"));
+                });
+                untrack.Start();
+                track.Start();
+                untrack.Join();
+                track.Join();
+                List<(bool Add, string Sub)> calls;
+                lock (stub.SubjectCalls) calls = stub.SubjectCalls.ToList();
+                var last = calls.Last(call => call.Sub == "urn:uuid:" + person);
+                Assert.True(last.Add, "round " + round + ": Remove Subject sent after the Add of a live session");
+            }
+        }
+        finally
+        {
+            receiver.Stop();
         }
     }
 
@@ -217,6 +317,70 @@ public class TokenCacheStateTests
             receiver.PollOnce();
             Assert.Equal(new[] { "L-a2", "L-a1" }, ended);
             Assert.True(receiver.IsTracked("L-b1"));
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void AnAccountWideEventWithASessionInItsSubjectEndsEverySessionOfThePerson()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-d1", SsfTests.LoginOf("dora", "IDP-D1"));
+            receiver.Track("L-d2", SsfTests.LoginOf("dora", "IDP-D2"));
+            receiver.Track("L-e1", SsfTests.LoginOf("eve", "IDP-E1"));
+            // session-revoked narrows to the session it names...
+            stub.Put(Events.Catalog["session_revoked"], SsfTests.Complex(stub.Url, "dora", "IDP-D1"), null, null, "", "");
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-d1" }, ended);
+            // Acknowledged, so it is not delivered again.
+            receiver.PollOnce();
+            receiver.Track("L-d1", SsfTests.LoginOf("dora", "IDP-D1"));
+            ended.Clear();
+            // ...an account-wide event does not, though its subject names one session.
+            stub.Put(Events.Catalog["account_disabled"], SsfTests.Complex(stub.Url, "dora", "IDP-D1"), null, null, "", "");
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-d1", "L-d2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+            Assert.True(receiver.IsTracked("L-e1"));
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void TheSessionsEndBeforeTheCallbackAndAThrowingCallbackStillAcknowledges()
+    {
+        using var stub = new SsfTests.Stub();
+        var calls = 0;
+        var trackedDuring = true;
+        SignalsReceiver? receiver = null;
+        receiver = new SignalsReceiver(stub.Url, (_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            trackedDuring = receiver!.IsTracked("L-f1");
+            throw new InvalidOperationException("the application failed");
+        }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-f1", SsfTests.LoginOf("fred", "IDP-F1"));
+            var fred = new Dictionary<string, object?> { ["format"] = "iss_sub", ["iss"] = stub.Url, ["sub"] = "urn:uuid:fred" };
+            stub.Put(Events.Catalog["account_disabled"], fred, null, null, "", "");
+            receiver.PollOnce();
+            receiver.PollOnce();
+            receiver.PollOnce();
+            Assert.Equal(1, calls);
+            Assert.False(trackedDuring);
+            Assert.False(receiver.IsTracked("L-f1"));
         }
         finally
         {
