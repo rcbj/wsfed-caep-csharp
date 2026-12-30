@@ -527,13 +527,16 @@ public class TokenCacheStateTests
             receiver.Track("L-x1", SsfTests.LoginOf("xena", "IDP-X1"));
             receiver.Track("L-x2", SsfTests.LoginOf("xena", "IDP-X2"));
             receiver.SessionIndex.TrackClock = null;
+            // Signed in now, after the cut-off: left out when the sessions are selected.
+            receiver.Track("L-x3", SsfTests.LoginOf("xena", "IDP-X3"));
             // Selected, then signed in again by someone else under the same local id.
             receiver.BeforeEnding = () => receiver.Track("L-x1", SsfTests.LoginOf("yuri", "IDP-Y1"));
             stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:xena" }, null, null, "", "", DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds());
             receiver.PollOnce();
             Assert.Equal(new[] { "L-x2" }, ended);
             Assert.Equal(new[] { "L-x1" }, receiver.SessionIndex.ByPerson("urn:uuid:yuri"));
-            lock (log.Lines) Assert.Contains(log.Lines, line => line.Contains("kept 1 session(s)", StringComparison.Ordinal));
+            // One line for the event: the one left out at selection and the one re-added before the end.
+            lock (log.Lines) Assert.Contains("kept 2 session(s)", Assert.Single(log.Lines, line => line.Contains("cut-off", StringComparison.Ordinal)), StringComparison.Ordinal);
         }
         finally
         {
