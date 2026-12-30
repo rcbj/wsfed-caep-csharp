@@ -216,7 +216,11 @@ public class ConcurrencyTests
         var port = FreePort();
         listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
         listener.Start();
-        _ = Task.Run(() =>
+        // The accept loop and each handler run on threads of their own: the
+        // blocking GetContext would otherwise hold a pool thread for the whole
+        // test, and an answer queued behind blocked pool threads could outlast
+        // the client's timeout.
+        new Thread(() =>
         {
             while (listener.IsListening)
             {
@@ -224,16 +228,16 @@ public class ConcurrencyTests
                 try { ctx = listener.GetContext(); }
                 catch { return; }
                 peers.AddOrUpdate(ctx.Request.RemoteEndPoint.ToString(), 1, (_, n) => n + 1);
-                ThreadPool.QueueUserWorkItem(_ =>
+                new Thread(() =>
                 {
                     var bytes = Encoding.UTF8.GetBytes(metadata);
                     ctx.Response.ContentType = "application/samlmetadata+xml";
                     ctx.Response.ContentLength64 = bytes.Length;
                     ctx.Response.OutputStream.Write(bytes);
                     ctx.Response.Close();
-                });
+                }) { IsBackground = true }.Start();
             }
-        });
+        }) { IsBackground = true }.Start();
         try
         {
             var cfg = Config();

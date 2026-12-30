@@ -470,7 +470,10 @@ public class AuthzenTests
                 HttpListenerContext ctx;
                 try { ctx = _listener.GetContext(); }
                 catch { return; }
-                ThreadPool.QueueUserWorkItem(_ => Handle(ctx));
+                // The handler runs on its own thread, one per request: test
+                // classes run in parallel here and some block pool threads, and
+                // an answer queued behind them could outlast the PEP's timeout.
+                new Thread(() => Handle(ctx)) { IsBackground = true }.Start();
             }
         }
 
