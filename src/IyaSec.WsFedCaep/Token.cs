@@ -42,6 +42,9 @@ sealed class TokenContext
     public int ClockSkewMs { get; set; }
     public bool WantAssertionsEncrypted { get; set; }
     public IReplayCache? Replay { get; set; }
+
+    /// <summary>Whether the raw replay key of earlier versions is checked and recorded too.</summary>
+    public bool LegacyReplayKeys { get; set; } = true;
     public DateTimeOffset Now { get; set; }
 }
 
@@ -237,9 +240,19 @@ static class Token
         if (notOnOrAfter != null && notOnOrAfter.Value.ToUnixTimeMilliseconds() > keep) keep = notOnOrAfter.Value.ToUnixTimeMilliseconds();
         keep += skew;
         IReplayCache replay = ctx.Replay ?? new MemoryReplayCache();
-        var replayId = ctx.IdPEntityId + " " + assertionId;
+        // The cache is keyed by the SHA-256 of the issuer and the id, the same in
+        // every process sharing an application's cache. While LegacyReplayKeys
+        // is on (the default, for a rolling upgrade of a shared cache) the raw
+        // key the earlier versions used is checked and recorded as well, so an
+        // assertion accepted by a process of either version is refused by both.
+        var rawId = ctx.IdPEntityId + " " + assertionId;
+        var replayId = TokenCacheSlots.Sha256(rawId);
         bool recorded;
-        try { recorded = replay.CheckAndRecord(replayId, DateTimeOffset.FromUnixTimeMilliseconds(keep)); }
+        try
+        {
+            recorded = replay.CheckAndRecord(replayId, DateTimeOffset.FromUnixTimeMilliseconds(keep));
+            if (!recorded && ctx.LegacyReplayKeys && replay.CheckAndRecord(rawId, DateTimeOffset.FromUnixTimeMilliseconds(keep))) recorded = true;
+        }
         catch (WsFedException ex) when (ex.Code == "replay") { throw; }
         catch (Exception ex) { throw new WsFedException("replay", ex.Message, ex); }
         if (recorded) throw new WsFedException("replay", "the assertion " + assertionId + " has been accepted before");
