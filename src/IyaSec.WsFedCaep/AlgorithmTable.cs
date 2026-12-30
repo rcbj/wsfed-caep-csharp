@@ -46,7 +46,7 @@ internal static class AlgorithmTable
 
     const string IdentityModel = "Microsoft.IdentityModel.JsonWebTokens 8.26.0 (JsonWebTokenHandler)";
     const string IdentityModelCustom = "JsonWebTokenHandler parses; our SignatureProvider (CustomCryptoProvider) over BouncyCastle";
-    const string SignedXmlOwn = "System.Security.Cryptography.Xml 10.0.16 (SignedXml)";
+    const string SignedXmlOwn = "System.Security.Cryptography.Xml 11.0.1 (SignedXml)";
     const string SignedXmlCustom = "SignedXml parses; our SignatureDescription (CryptoConfig)";
     const string NoEdDsa = "a Microsoft.IdentityModel release with EdDSA (RFC 8037) on every OS .NET 10 runs on; 8.26.0 has none";
     const string NoK1 = "a Microsoft.IdentityModel release with ES256K (RFC 8812); 8.26.0 has none";
