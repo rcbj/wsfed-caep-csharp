@@ -340,6 +340,22 @@ public sealed class MemorySessionIndex
         return Find(session => session.IdPSession == wanted);
     }
 
+    /// <summary>
+    /// Every session of the people who own this provider session's sessions; the provider
+    /// session's own sessions when none has a known owner.
+    /// </summary>
+    internal List<string> ByOwnersOfIdPSession(string idpSession)
+    {
+        var wanted = Hash("i\0" + idpSession);
+        HashSet<string> owners;
+        lock (_gate)
+        {
+            owners = _sessions.Values.Where(held => held.IdPSession == wanted && held.Person != "").Select(held => held.Person).ToHashSet(StringComparer.Ordinal);
+        }
+        if (owners.Count == 0) return Find(session => session.IdPSession == wanted);
+        return Find(session => owners.Contains(session.Person));
+    }
+
     // The matches are opened (one decryption each) to give back their local
     // ids; the others are compared by hash only.
     List<string> Find(Func<Held, bool> match)
@@ -1096,7 +1112,9 @@ public sealed class SignalsReceiver
         if (idp != "" && eventType == Events.Catalog["session_revoked"]) return _index.ByIdPSession(idp);
         if (subject.TryGetValue("person", out var person) && person != "") return _index.ByPerson(person);
         if (subject.TryGetValue("email", out var email) && email != "") return _index.ByEmail(email);
-        if (idp != "") return _index.ByIdPSession(idp);
+        // Naming only a provider session, an account-wide event ends every
+        // session of its owners.
+        if (idp != "") return _index.ByOwnersOfIdPSession(idp);
         return new List<string>();
     }
 
@@ -1264,20 +1282,39 @@ public sealed class SignalsReceiver
     }
 
     // One sender at a time, so the calls leave in the order they were queued.
+    // A caller that finds another sending returns at once and leaves its calls
+    // to that one, so no caller waits behind another's HTTP calls. A sender
+    // sends only what was queued when it took the gate, and once more for
+    // what arrived while it sent; anything later goes with the next Track,
+    // Untrack or poll, so no caller is kept sending.
     void SendSubjectCalls()
     {
-        lock (_sendGate)
+        for (var pass = 0; pass < 2; pass++)
         {
-            while (true)
+            if (!Monitor.TryEnter(_sendGate)) return;
+            try
             {
-                (bool Add, Session Session) next;
-                lock (_subjectLock)
+                int count;
+                lock (_subjectLock) count = _subjectCalls.Count;
+                for (var i = 0; i < count; i++)
                 {
-                    if (_subjectCalls.Count == 0) return;
-                    next = _subjectCalls[0];
-                    _subjectCalls.RemoveAt(0);
+                    (bool Add, Session Session) next;
+                    lock (_subjectLock)
+                    {
+                        if (_subjectCalls.Count == 0) break;
+                        next = _subjectCalls[0];
+                        _subjectCalls.RemoveAt(0);
+                    }
+                    SubjectCall(next.Add, next.Session);
                 }
-                SubjectCall(next.Add, next.Session);
+            }
+            finally
+            {
+                Monitor.Exit(_sendGate);
+            }
+            lock (_subjectLock)
+            {
+                if (_subjectCalls.Count == 0) return;
             }
         }
     }

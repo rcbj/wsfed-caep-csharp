@@ -62,3 +62,5 @@ The install script never prints a generated test-user password: it writes it to 
 ## Notes another agent kept about this repository
 
 On rcbj's workstation the Grok agent records what it learns about this repository outside the repository: topic files under `~/.grok/memory-v2/` (the iya-sts and id-proto-debugger workspaces hold most of the library and iya-pep notes) and the full text of its sessions in `~/.grok/sessions/session_search.sqlite` (table `session_docs`). Before deciding something was never recorded, search them: `grep -ril TERM ~/.grok/memory-v2/workspaces/*/topics ~/.grok/memory-v2/global/topics`. They may be out of date; check what they say against this repository.
+
+`SendSubjectCalls` uses `Monitor.TryEnter` (a second caller returns at once) and sends at most what was queued plus one more pass. An account-wide event naming only a sid ends its owners' sessions (`ByOwnersOfIdPSession`).

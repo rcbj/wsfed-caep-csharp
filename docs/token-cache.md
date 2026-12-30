@@ -50,3 +50,6 @@ The library never changes the host process by itself. `TokenCacheHardening.Disab
 **The replay cache during an upgrade.** The cache is keyed by `SHA-256(issuer + " " + assertion id)`; earlier versions used that string unhashed. While `RelyingParty.LegacyReplayKeys` is on (the default), each accepted assertion is checked and recorded under both keys, so in a cache shared by processes of both versions an assertion accepted by either is refused by both. Turn it off once every process runs this version and the older entries have expired.
 
 **The receiver ends the sessions before it calls the application.** For an event that ends sessions, the library removes them from its index first and then calls `onEndSessions`; a callback that fails is logged, and the event is still acknowledged.
+
+**An account-wide event naming only a provider session** ends every session of the people who own that provider session's sessions, and only that provider session's sessions when none has a known owner. Only session-revoked narrows to the session.
+

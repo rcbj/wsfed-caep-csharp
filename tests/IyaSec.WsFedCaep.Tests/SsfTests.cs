@@ -55,6 +55,9 @@ public class SsfTests
         public int VerifyStatus = 204;
         // Off unless a test asks: the Add/Remove Subject endpoints, and what they were sent.
         public bool PublishSubjects;
+        // Subject calls wait on this while it is reset.
+        public readonly ManualResetEventSlim SubjectHold = new(true);
+        public readonly ManualResetEventSlim SubjectEntered = new(false);
         public List<(bool Add, string Sub)> SubjectCalls { get; } = new();
         public RSA Key { get; } = RSA.Create(2048);
         public RSA Other { get; } = RSA.Create(2048);
@@ -136,6 +139,8 @@ public class SsfTests
                 {
                     var subject = parsed?.GetValueOrDefault("subject") as Dictionary<string, object?>;
                     var who = subject?.GetValueOrDefault("sub") as string ?? subject?.GetValueOrDefault("email") as string ?? "";
+                    SubjectEntered.Set();
+                    SubjectHold.Wait(TimeSpan.FromSeconds(30));
                     SubjectCalls.Add((path.EndsWith("add", StringComparison.Ordinal), who));
                     body = new Dictionary<string, object?>();
                 }

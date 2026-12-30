@@ -104,9 +104,23 @@ public class TokenCacheStateTests
         Assert.Equal(TokenCacheSlots.Sha256(login.Issuer + " " + login.AssertionId), key);
         var again = Assert.Throws<WsFedException>(() => rp.HandleReply(new ReplyRequest { Method = "POST", Url = "/wsfed", Body = body }, null));
         Assert.Equal("replay", again.Code);
-        // On by default: during a rolling upgrade an assertion that a process
-        // of an earlier version accepted (under the raw key) is still a replay,
-        // and this version records the raw key too.
+    }
+
+    [Fact]
+    public void DuringARollingUpgradeAnAssertionAnEarlierVersionAcceptedIsStillAReplay()
+    {
+        var cfg = new Dictionary<string, object?>
+        {
+            ["realm"] = "https://rp.test/",
+            ["replyUrl"] = "https://rp.test/wsfed",
+            ["privateKey"] = StubIdp.RpKey,
+            ["certificate"] = StubIdp.RpCert,
+            ["idpMetadata"] = StubIdp.IdPMetadata(),
+            ["allowUnsolicited"] = true,
+        };
+        // On by default: an assertion that a process of an earlier version
+        // accepted (under the raw key) is still a replay, and this version
+        // records the raw key too.
         var probe = new Recording();
         var current = RelyingParty.Create(cfg, Path.GetTempPath(), probe);
         Assert.True(current.LegacyReplayKeys);
@@ -384,6 +398,61 @@ public class TokenCacheStateTests
         }
         finally
         {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void AnAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-g1", SsfTests.LoginOf("gil", "IDP-G1"));
+            receiver.Track("L-g2", SsfTests.LoginOf("gil", "IDP-G2"));
+            receiver.Track("L-h1", SsfTests.LoginOf("hal", "IDP-H1"));
+            Dictionary<string, object?> Sid(string id) => new()
+            {
+                ["format"] = "complex",
+                ["session"] = new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = id },
+            };
+            stub.Put(Events.Catalog["account_disabled"], Sid("IDP-G1"), null, null, "", "");
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-g1", "L-g2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+            Assert.True(receiver.IsTracked("L-h1"));
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void ASecondCallerDoesNotWaitBehindASubjectCallInFlight()
+    {
+        using var stub = new SsfTests.Stub { PublishSubjects = true };
+        var receiver = new SignalsReceiver(stub.Url, (_, _) => { }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        stub.SubjectHold.Reset();
+        stub.SubjectEntered.Reset();
+        try
+        {
+            var first = new Thread(() => receiver.Track("L-k1", SsfTests.LoginOf("kit", "IDP-K1")));
+            first.Start();
+            Assert.True(stub.SubjectEntered.Wait(TimeSpan.FromSeconds(30)));
+            var second = Task.Run(() => receiver.Track("L-l1", SsfTests.LoginOf("lou", "IDP-L1")));
+            Assert.True(second.Wait(TimeSpan.FromSeconds(5)), "Track waited behind another caller's subject call");
+            stub.SubjectHold.Set();
+            Assert.True(first.Join(TimeSpan.FromSeconds(30)));
+            receiver.PollOnce();
+            lock (stub.SubjectCalls) Assert.Contains((true, "urn:uuid:lou"), stub.SubjectCalls);
+        }
+        finally
+        {
+            stub.SubjectHold.Set();
             receiver.Stop();
         }
     }
