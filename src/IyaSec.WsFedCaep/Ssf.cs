@@ -195,6 +195,9 @@ public sealed class MemorySessionIndex
     /// </summary>
     public event Action<Session>? Dropped;
 
+    // A test's clock for the first-tracked time; null is the real one.
+    internal Func<long>? TrackClock { get; set; }
+
     public void Add(Session session)
     {
         var email = session.Email.ToLowerInvariant();
@@ -210,7 +213,7 @@ public sealed class MemorySessionIndex
             Email = email == "" ? "" : Hash("e\0" + email),
             IdPSession = session.IdPSession == "" ? "" : Hash("i\0" + session.IdPSession),
             Until = until,
-            Tracked = now,
+            Tracked = TrackClock?.Invoke() ?? now,
         };
         var dropped = new List<(string Slot, string Sealed)>();
         lock (_gate)
@@ -317,6 +320,27 @@ public sealed class MemorySessionIndex
             if (!_sessions.TryGetValue(slot, out var held)) return false;
             return held.Until > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
+    }
+
+    /// <summary>
+    /// Takes the session only while the index still tracks it from at or
+    /// before <paramref name="cutoffMs"/>: false when the local id now holds a
+    /// sign-in tracked after it (re-added since it was selected), which stays.
+    /// True when it was taken, or is no longer held.
+    /// </summary>
+    internal bool TakeIfTrackedBy(string localId, long cutoffMs, out Session? taken)
+    {
+        var slot = Hash(localId);
+        Held? held;
+        taken = null;
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(slot, out held)) return true;
+            if (held.Tracked > cutoffMs) return false;
+            Drop(slot);
+        }
+        taken = Open(slot, held.Sealed);
+        return true;
     }
 
     /// <summary>Removes the row even when it has expired, so untrack always forgets it.</summary>
@@ -1086,18 +1110,30 @@ public sealed class SignalsReceiver
             object? sub = payload.GetValueOrDefault("sub_id");
             if (sub == null && pair.Value is Dictionary<string, object?> bodyMap) sub = bodyMap.GetValueOrDefault("subject");
             var subject = Events.SubjectOf(sub, issuer);
-            var sessions = SessionsFor(pair.Key, subject, Cutoff(payload));
+            var cutoff = Cutoff(payload);
+            var sessions = SessionsFor(pair.Key, subject, cutoff, out var newer);
             var ends = _endOn.Contains(pair.Key) && sessions.Count > 0;
+            if (ends)
+            {
+                BeforeEnding?.Invoke();
+                // The library's own removals first, so the sessions end
+                // whatever the application's callback does. Each is taken
+                // only if the index still tracks it from at or before the
+                // cut-off: a sign-in re-added under the same local id since it
+                // was selected is newer than the event, and stays.
+                newer += sessions.RemoveAll(localId => !Forget(localId, cutoff));
+                ends = sessions.Count > 0;
+            }
+            // One line per event, a count only, so a lagging clock or a wrong iat shows.
+            if (newer > 0) _log.Info("ssf: kept " + newer + " session(s) signed in after the " + pair.Key + " event's cut-off");
             var evt = new SignalEvent { Type = pair.Key, Payload = pair.Value, Subject = subject, Jti = jti, Sessions = sessions, Ended = ends };
             if (payload.GetValueOrDefault("iat") is double d) evt.Iat = d;
             else if (payload.GetValueOrDefault("iat") is long n) evt.Iat = n;
             if (payload.GetValueOrDefault("txn") is string txn) evt.Txn = txn;
             if (ends)
             {
-                // The library's own removals first, so the sessions end
-                // whatever the application's callback does; a callback that
-                // throws is logged, and the SET is still acknowledged.
-                foreach (var localId in sessions) Forget(localId);
+                // A callback that throws is logged, and the SET is still
+                // acknowledged.
                 try { _onEnd(sessions, evt); }
                 catch (Exception ex)
                 {
@@ -1124,7 +1160,7 @@ public sealed class SignalsReceiver
 
     // The latest tracked time (Unix ms) a session an event ends may have:
     // min(iat, arrival) + 60 s, so a SET delivered late does not end a sign-in
-    // made after the event. A missing or out-of-range iat counts
+    // made after the event. A missing, non-numeric or out-of-range iat counts
     // as the arrival.
     internal static long Cutoff(Dictionary<string, object?> payload)
     {
@@ -1138,12 +1174,12 @@ public sealed class SignalsReceiver
         return at + 60_000;
     }
 
-    List<string> SessionsFor(string eventType, Dictionary<string, string> subject, long cutoffMs)
+    // The sessions an event names that the index tracked at or before the
+    // cut-off; how many it left out for being newer is the caller's to log.
+    List<string> SessionsFor(string eventType, Dictionary<string, string> subject, long cutoffMs, out int excluded)
     {
         var found = SessionsFor(eventType, subject);
-        var excluded = found.RemoveAll(localId => _index.TrackedAt(localId) is { } tracked && tracked > cutoffMs);
-        // One line, a count only, so a lagging clock or a wrong iat shows.
-        if (excluded > 0) _log.Info("ssf: kept " + excluded + " session(s) signed in after the " + eventType + " event's cut-off");
+        excluded = found.RemoveAll(localId => _index.TrackedAt(localId) is { } tracked && tracked > cutoffMs);
         return found;
     }
 
@@ -1281,6 +1317,22 @@ public sealed class SignalsReceiver
             _log.Error("ssf: adding " + string.Join(", ", missing) + " to stream " + streamId + " failed: " + ex.Message);
         }
         return found;
+    }
+
+    // Called between selecting the sessions an event ends and ending them;
+    // a test re-adds a sign-in there.
+    internal Action? BeforeEnding { get; set; }
+
+    bool Forget(string localId, long cutoffMs)
+    {
+        bool taken;
+        lock (_trackGate)
+        {
+            taken = _index.TakeIfTrackedBy(localId, cutoffMs, out var session);
+            if (session != null) SubjectsGone(session);
+        }
+        if (taken) SendSubjectCalls();
+        return taken;
     }
 
     void Forget(string localId)

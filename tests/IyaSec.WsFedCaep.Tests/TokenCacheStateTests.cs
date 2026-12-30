@@ -512,6 +512,89 @@ public class TokenCacheStateTests
     }
 
     [Fact]
+    public void ASignInReAddedUnderTheSameLocalIdBeforeTheEndIsKept()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var log = new SsfTests.MemLog();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = log });
+        receiver.Start();
+        try
+        {
+            // Both signed in ten minutes ago; the event was issued five minutes ago.
+            var tenMinutesAgo = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeMilliseconds();
+            receiver.SessionIndex.TrackClock = () => tenMinutesAgo;
+            receiver.Track("L-x1", SsfTests.LoginOf("xena", "IDP-X1"));
+            receiver.Track("L-x2", SsfTests.LoginOf("xena", "IDP-X2"));
+            receiver.SessionIndex.TrackClock = null;
+            // Signed in now, after the cut-off: left out when the sessions are selected.
+            receiver.Track("L-x3", SsfTests.LoginOf("xena", "IDP-X3"));
+            // Selected, then signed in again by someone else under the same local id.
+            receiver.BeforeEnding = () => receiver.Track("L-x1", SsfTests.LoginOf("yuri", "IDP-Y1"));
+            stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:xena" }, null, null, "", "", DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds());
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-x2" }, ended);
+            Assert.Equal(new[] { "L-x1" }, receiver.SessionIndex.ByPerson("urn:uuid:yuri"));
+            // One line for the event: the one left out at selection and the one re-added before the end.
+            lock (log.Lines) Assert.Contains("kept 2 session(s)", Assert.Single(log.Lines, line => line.Contains("cut-off", StringComparison.Ordinal)), StringComparison.Ordinal);
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void ASetWithAFractionalIatIsAccepted()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-f1", SsfTests.LoginOf("fern", "IDP-F1"));
+            var jti = stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:fern" }, null, null, "", "", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0);
+            receiver.PollOnce();
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-f1" }, ended);
+            lock (stub.Acked) Assert.Contains(jti, stub.Acked);
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void ASetWithAStringIatIsAcceptedAndItsIatCountsAsTheArrival()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-g1", SsfTests.LoginOf("gale", "IDP-G1"));
+            var fetches = Volatile.Read(ref stub.JwksFetches);
+            var jti = stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:gale" }, null, null, "", "", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture));
+            receiver.PollOnce();
+            receiver.PollOnce();
+            Assert.Equal(fetches, Volatile.Read(ref stub.JwksFetches));
+            // The token library reads it, so it is not refused; the cut-off takes
+            // the arrival for a non-number, and the session ends.
+            Assert.Equal(new[] { "L-g1" }, ended);
+            string seen;
+            lock (stub.Acked) seen = stub.Acked.Contains(jti) ? "acked" : "errs:" + System.Text.Json.JsonSerializer.Serialize(stub.Errs.GetValueOrDefault(jti));
+            Assert.Equal("acked", seen);
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
     public void TheCutOffIsTheEarlierOfIatAndArrivalPlusAMinute()
     {
         var before = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
