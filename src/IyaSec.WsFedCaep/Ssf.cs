@@ -80,6 +80,9 @@ public static class Events
         }
         var one = Simple(item, issuer);
         if (one.GetValueOrDefault("sub") is { Length: > 0 } sub) result["person"] = sub;
+        // A bare opaque identifier names the person (their sub), never a
+        // session: only a complex subject's "session" names one.
+        else if (one.GetValueOrDefault("opaque") is { Length: > 0 } bare) result["person"] = bare;
         if (one.GetValueOrDefault("email") is { Length: > 0 } mail) result["email"] = mail;
         return result;
     }

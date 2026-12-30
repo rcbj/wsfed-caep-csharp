@@ -25,7 +25,10 @@ reads the saved chain for its own HTTPS client.
 iya-sts main may set the WS-Federation assertion SessionIndex to the assertion
 id. The CAEP session-revoked subject names the sign-on session, so the index may
 find nobody, and then the event ends nothing: a session-revoked never widens to
-the person. The check requires the event to be received.
+the person. The check requires the event to be received, then emits RISC
+account-disabled for the test account (risc.subjectFormat iss_sub, the person's
+sub, which the demo indexes as the nameidentifier) and requires it to end the
+local session.
 
 The unit suite stays `docker build --target test`. This file is the live half.
 It uses the host's Python and Docker. The .NET SDK never runs on the host.
@@ -78,6 +81,8 @@ ROOT = Path(__file__).resolve().parents[1]
 STS_REPO = "https://github.com/rcbj/iya-sts.git"
 CAEP = "https://schemas.openid.net/secevent/caep/event-type/"
 CREDENTIAL_CHANGE = CAEP + "credential-change"
+RISC = "https://schemas.openid.net/secevent/risc/event-type/"
+ACCOUNT_DISABLED = RISC + "account-disabled"
 SESSION_REVOKED = CAEP + "session-revoked"
 FORBIDDEN_PORTS = {3000, 8081, *range(18481, 18496)}
 PROTECTED_CONTAINERS = {"iya-sts-live-main", "iya-sts-live-probe"}
@@ -551,6 +556,21 @@ def emit(client, sts_origin, token, session_id, event_type):
     print(f"emitted {event_type}: {message or json.dumps(parsed)[:200]}", flush=True)
 
 
+def emit_risc(client, sts_origin, token, username, event_type):
+    # iya-sts names a RISC account subject in risc.subjectFormat, iss_sub by
+    # default: the person's sub, which is the nameidentifier the demo indexes.
+    status, parsed = admin_json(client, sts_origin, token, "POST", "/admin-api/risc/emit", {
+        "account_id": username,
+        "type": event_type,
+    })
+    if status != 200 or parsed.get("ok") is False:
+        raise RuntimeError(f"emitting RISC {event_type} answered {status}: {json.dumps(parsed)[:500]}")
+    message = str(parsed.get("message") or "")
+    if "Nothing was sent" in message:
+        raise RuntimeError(f"emitting RISC {event_type} reached no stream: {message}")
+    print(f"emitted RISC {event_type}: {message or json.dumps(parsed)[:200]}", flush=True)
+
+
 def wait_for(driver, predicate, what):
     deadline = time.time() + 30
     last = None
@@ -930,6 +950,16 @@ def main():
                 item.get("type") == SESSION_REVOKED for item in row.get("events") or []
             ),
             "session-revoked to be received",
+        )
+        # A matched ending event: account-disabled names the person the demo
+        # indexed, so the receiver ends the session.
+        emit_risc(client, sts_origin, token, username, "account-disabled")
+        finished = wait_for(
+            driver,
+            lambda row: row.get("signedIn") is False and any(
+                item.get("type") == ACCOUNT_DISABLED for item in row.get("events") or []
+            ),
+            "account-disabled to end the local session",
         )
         result = {
             "ok": True,

@@ -5,7 +5,7 @@
 
 The relying party keeps no session: `HandleReply` returns the `Login` and the application keeps its own session. What the library itself holds is the **session index** of the Shared Signals receiver (`MemorySessionIndex`: for each tracked local session, the person, email address and IdP session (`SessionIndex`) an event may name) and the **replay cache** (`IReplayCache`: the assertions already accepted, until they expire). This page lists how that state is protected, with every default.
 
-**An email address is trusted as the identity provider asserts it.** SAML and WS-Federation attributes carry no `email_verified`, so an email attribute (or an email-format NameID) in an assertion this library has verified is used to find the sessions an event names by address. An application that does not trust its identity provider's addresses should name people by subject instead.
+**An email address is trusted as the identity provider asserts it.** SAML and WS-Federation attributes carry no `email_verified`, so address-only events are matched against the asserted address: an email attribute (or an email-format NameID) in an assertion this library has verified. An application that does not trust its identity provider's addresses should name people by subject instead.
 
 **A fresh install needs nothing new**: everything below that is on works without an external service, package, key or setting.
 
@@ -53,5 +53,5 @@ The library never changes the host process by itself. `TokenCacheHardening.Disab
 
 **The receiver ends the sessions before it calls the application.** For an event that ends sessions, the library removes them from its index first and then calls `onEndSessions`; a callback that fails is logged, and the event is still acknowledged.
 
-**An account-wide event naming only a provider session** ends every session of the people who own that provider session's sessions, and only that provider session's sessions when none has a known owner. Only session-revoked narrows to the session.
+**An account-wide event naming only a provider session** ends every session of the people who own that provider session's sessions, and that provider session's own sessions. A bare opaque subject names the person, never a session. Only session-revoked narrows to the session.
 

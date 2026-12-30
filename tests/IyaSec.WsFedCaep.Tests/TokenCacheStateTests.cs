@@ -403,6 +403,29 @@ public class TokenCacheStateTests
     }
 
     [Fact]
+    public void AnAccountWideEventNamingABareOpaqueIdEndsThatPersonsSessions()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-p1", SsfTests.LoginOf("pia", "IDP-P1"));
+            receiver.Track("L-p2", SsfTests.LoginOf("pia", "IDP-P2"));
+            receiver.Track("L-q1", SsfTests.LoginOf("quinn", "urn:uuid:pia"));
+            stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:pia" }, null, null, "", "");
+            receiver.PollOnce();
+            // The person's sessions, and not a session whose provider id is that value.
+            Assert.Equal(new[] { "L-p1", "L-p2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
     public void AnAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner()
     {
         using var stub = new SsfTests.Stub();
