@@ -564,7 +564,7 @@ public class TokenCacheStateTests
     }
 
     [Fact]
-    public void ASetWithAStringIatIsHandledAsTheTokenLibraryReadsIt()
+    public void ASetWithAStringIatIsAcceptedAndItsIatCountsAsTheArrival()
     {
         using var stub = new SsfTests.Stub();
         var ended = new List<string>();
@@ -578,7 +578,9 @@ public class TokenCacheStateTests
             receiver.PollOnce();
             receiver.PollOnce();
             Assert.Equal(fetches, Volatile.Read(ref stub.JwksFetches));
-            // Whatever the token library makes of it, the receiver does not fetch the keys again for it.
+            // The token library reads it, so it is not refused; the cut-off takes
+            // the arrival for a non-number, and the session ends.
+            Assert.Equal(new[] { "L-g1" }, ended);
             string seen;
             lock (stub.Acked) seen = stub.Acked.Contains(jti) ? "acked" : "errs:" + System.Text.Json.JsonSerializer.Serialize(stub.Errs.GetValueOrDefault(jti));
             Assert.Equal("acked", seen);
