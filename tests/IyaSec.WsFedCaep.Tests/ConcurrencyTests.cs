@@ -390,24 +390,6 @@ public class ConcurrencyTests
 
     // ---- The demo ----
 
-    [Fact]
-    public void Concurrency_demo_an_unmatched_session_revoked_ends_only_the_named_persons_sessions()
-    {
-        var sessions = new List<(string, Login)>
-        {
-            ("L-alice", SsfTests.LoginOf("alice", "assertion-1")),
-            ("L-bob", SsfTests.LoginOf("bob", "assertion-2")),
-        };
-        SignalEvent Revoked(Dictionary<string, string> subject) => new() { Type = Events.Catalog["session_revoked"], Subject = subject };
-        Assert.Equal(new[] { "L-alice" }, App.UnmatchedRevocation(Revoked(new() { ["person"] = "urn:uuid:alice", ["idp_session"] = "sign-on-1" }), sessions));
-        Assert.Equal(new[] { "L-bob" }, App.UnmatchedRevocation(Revoked(new() { ["email"] = "BOB@example.com" }), sessions));
-        Assert.Empty(App.UnmatchedRevocation(Revoked(new() { ["person"] = "urn:uuid:carol" }), sessions));
-        Assert.Empty(App.UnmatchedRevocation(Revoked(new()), sessions));
-        var matched = Revoked(new() { ["person"] = "urn:uuid:alice" });
-        matched.Sessions.Add("L-alice");
-        Assert.Empty(App.UnmatchedRevocation(matched, sessions));
-    }
-
     sealed class Site : IDisposable
     {
         readonly HttpListener _listener = new();

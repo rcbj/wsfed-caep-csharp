@@ -90,7 +90,7 @@ IYA_STS_IMAGE=iya-sts-live:main LIVE_STS_PORT=18525 LIVE_DEMO_PORT=18625 python3
 
 The defaults are 18525 for iya-sts and 18625 for the demo. Do not bind host ports 3000, 8081, or 18481 to 18495. The containers are `iya-sts-live-wsfed-caep-csharp` and `wsfed-caep-csharp-live-demo`, and the script removes both. Secrets reach `docker run` as `-e NAME`, never on the command line.
 
-iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. The CAEP session-revoked subject names the sign-on session, so the index finds nobody. The demo ends its one session from the event handler (`App.Remember` in `demo/IyaSec.WsFed.Demo/App.cs`). That is demo code.
+iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. The CAEP session-revoked subject names the sign-on session, so the index may find nobody, and then the event ends no session: a session-revoked narrows to the provider session it names and never widens to the person. The live check requires the event to be received.
 
 [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) runs `docker build --target test .` and then the live script at 07:38 UTC (`38 7 * * *`), and on `workflow_dispatch`. Push and pull-request CI stays in `tests.yml`.
 

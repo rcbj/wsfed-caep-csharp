@@ -340,8 +340,8 @@ public sealed class MemorySessionIndex
     }
 
     /// <summary>
-    /// Every session of the people who own this provider session's sessions; the provider
-    /// session's own sessions when none has a known owner.
+    /// Every session of the people who own this provider session's sessions, and the provider
+    /// session's own sessions (one with no known owner still ends).
     /// </summary>
     internal List<string> ByOwnersOfIdPSession(string idpSession)
     {
@@ -351,8 +351,10 @@ public sealed class MemorySessionIndex
         {
             owners = _sessions.Values.Where(held => held.IdPSession == wanted && held.Person != "").Select(held => held.Person).ToHashSet(StringComparer.Ordinal);
         }
+        // The provider session's own sessions too, so one with no known owner
+        // still ends.
         if (owners.Count == 0) return Find(session => session.IdPSession == wanted);
-        return Find(session => owners.Contains(session.Person));
+        return Find(session => session.IdPSession == wanted || owners.Contains(session.Person));
     }
 
     // The matches are opened (one decryption each) to give back their local

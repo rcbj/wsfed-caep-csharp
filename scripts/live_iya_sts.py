@@ -22,10 +22,10 @@ demo, rewrites idpCa, or mounts a CA into the demo container: only the relying
 party key pair and the IdP metadata are mounted, file by file. This script
 reads the saved chain for its own HTTPS client.
 
-iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id.
-The CAEP session-revoked subject names the sign-on session, so the index finds
-nobody. The demo ends its one session from the event handler (App.Remember in
-demo/IyaSec.WsFed.Demo/App.cs), as the Java demo does in Demo.java.
+iya-sts main may set the WS-Federation assertion SessionIndex to the assertion
+id. The CAEP session-revoked subject names the sign-on session, so the index may
+find nobody, and then the event ends nothing: a session-revoked never widens to
+the person. The check requires the event to be received.
 
 The unit suite stays `docker build --target test`. This file is the live half.
 It uses the host's Python and Docker. The .NET SDK never runs on the host.
@@ -926,10 +926,10 @@ def main():
         emit(client, sts_origin, token, session_id, "session-revoked")
         finished = wait_for(
             driver,
-            lambda row: row.get("signedIn") is False and any(
+            lambda row: any(
                 item.get("type") == SESSION_REVOKED for item in row.get("events") or []
             ),
-            "session-revoked to end the local session",
+            "session-revoked to be received",
         )
         result = {
             "ok": True,

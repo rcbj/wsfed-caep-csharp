@@ -423,6 +423,26 @@ public class TokenCacheStateTests
             receiver.PollOnce();
             Assert.Equal(new[] { "L-g1", "L-g2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
             Assert.True(receiver.IsTracked("L-h1"));
+            // A provider session shared by an owner and a sign-in that named
+            // nobody: the owner's sessions and the ownerless one all end.
+            var nobody = SsfTests.LoginOf("x", "IDP-M");
+            nobody.Attributes.Clear();
+            receiver.Track("L-m1", SsfTests.LoginOf("hal", "IDP-M"));
+            receiver.Track("L-m2", nobody);
+            ended.Clear();
+            stub.Put(Events.Catalog["account_disabled"], Sid("IDP-M"), null, null, "", "");
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-h1", "L-m1", "L-m2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+            // No known owner at all: the provider session's own sessions.
+            var alone = SsfTests.LoginOf("x", "IDP-N");
+            alone.Attributes.Clear();
+            receiver.Track("L-n1", alone);
+            receiver.Track("L-o1", SsfTests.LoginOf("ora", "IDP-O1"));
+            ended.Clear();
+            stub.Put(Events.Catalog["account_disabled"], Sid("IDP-N"), null, null, "", "");
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-n1" }, ended);
+            Assert.True(receiver.IsTracked("L-o1"));
         }
         finally
         {
