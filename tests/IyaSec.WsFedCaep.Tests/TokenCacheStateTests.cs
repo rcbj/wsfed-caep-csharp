@@ -494,8 +494,8 @@ public class TokenCacheStateTests
         {
             receiver.Track("L-w1", SsfTests.LoginOf("wren", "IDP-W1"));
             var jti = stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:wren" }, null, null, "", "", 1e300);
-            receiver.PollOnce();
             var fetches = Volatile.Read(ref stub.JwksFetches);
+            receiver.PollOnce();
             receiver.PollOnce();
             Assert.Empty(ended);
             Assert.True(receiver.IsTracked("L-w1"));
