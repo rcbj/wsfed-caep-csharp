@@ -426,6 +426,48 @@ public class TokenCacheStateTests
     }
 
     [Fact]
+    public void ALateSetKeepsASignInMadeAfterIt()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-r1", SsfTests.LoginOf("rhea", "IDP-R1"));
+            // Issued ten minutes ago and delivered now: the sign-in made since
+            // is newer than the event and is kept.
+            var tenMinutesAgo = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeSeconds();
+            stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:rhea" }, null, null, "", "", tenMinutesAgo);
+            receiver.PollOnce();
+            Assert.Empty(ended);
+            Assert.True(receiver.IsTracked("L-r1"));
+            // A current one ends it.
+            stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:rhea" }, null, null, "", "");
+            receiver.PollOnce();
+            Assert.Equal(new[] { "L-r1" }, ended);
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void TheCutOffIsTheEarlierOfIatAndArrivalPlusAMinute()
+    {
+        var before = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var past = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeSeconds();
+        Assert.Equal(past * 1000 + 60_000, SignalsReceiver.Cutoff(new() { ["iat"] = past }));
+        foreach (var odd in new object?[] { null, double.NaN, double.PositiveInfinity, -5L, 1e300, "123", (double)DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeSeconds() })
+        {
+            var payload = new Dictionary<string, object?>();
+            if (odd != null) payload["iat"] = odd;
+            Assert.InRange(SignalsReceiver.Cutoff(payload), before + 60_000, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 60_000);
+        }
+    }
+
+    [Fact]
     public void AnAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner()
     {
         using var stub = new SsfTests.Stub();

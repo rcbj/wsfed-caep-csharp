@@ -151,6 +151,9 @@ public sealed class MemorySessionIndex
         public string Email = "";
         public string IdPSession = "";
         public long Until;
+        // When this index first tracked the session (Unix ms): an event
+        // ends only sessions tracked at or before its cut-off.
+        public long Tracked;
         public LinkedListNode<string>? Node;
     }
 
@@ -207,6 +210,7 @@ public sealed class MemorySessionIndex
             Email = email == "" ? "" : Hash("e\0" + email),
             IdPSession = session.IdPSession == "" ? "" : Hash("i\0" + session.IdPSession),
             Until = until,
+            Tracked = now,
         };
         var dropped = new List<(string Slot, string Sealed)>();
         lock (_gate)
@@ -214,6 +218,7 @@ public sealed class MemorySessionIndex
             if (_sessions.TryGetValue(slot, out var previous))
             {
                 held.Node = previous.Node;
+                held.Tracked = previous.Tracked;
                 Count(previous, -1);
             }
             else
@@ -464,6 +469,13 @@ public sealed class MemorySessionIndex
     public override string ToString()
     {
         lock (_gate) return "MemorySessionIndex(" + _sessions.Count + " sessions)";
+    }
+
+    /// <summary>When the index first tracked this session (Unix ms), or null when it holds none.</summary>
+    internal long? TrackedAt(string localId)
+    {
+        var slot = Hash(localId);
+        lock (_gate) return _sessions.TryGetValue(slot, out var held) ? held.Tracked : null;
     }
 
     public static Session TrackedFrom(string localId, Login? login, string? subjectAttribute, DateTimeOffset? expiresAt)
@@ -1063,7 +1075,7 @@ public sealed class SignalsReceiver
             object? sub = payload.GetValueOrDefault("sub_id");
             if (sub == null && pair.Value is Dictionary<string, object?> bodyMap) sub = bodyMap.GetValueOrDefault("subject");
             var subject = Events.SubjectOf(sub, issuer);
-            var sessions = SessionsFor(pair.Key, subject);
+            var sessions = SessionsFor(pair.Key, subject, Cutoff(payload));
             var ends = _endOn.Contains(pair.Key) && sessions.Count > 0;
             var evt = new SignalEvent { Type = pair.Key, Payload = pair.Value, Subject = subject, Jti = jti, Sessions = sessions, Ended = ends };
             if (payload.GetValueOrDefault("iat") is double d) evt.Iat = d;
@@ -1097,6 +1109,29 @@ public sealed class SignalsReceiver
                 }
             }
         }
+    }
+
+    // The latest tracked time (Unix ms) a session an event ends may have:
+    // min(iat, arrival) + 60 s, so a SET delivered late does not end a sign-in
+    // made after the event. A missing, non-finite or out-of-range iat counts
+    // as the arrival.
+    internal static long Cutoff(Dictionary<string, object?> payload)
+    {
+        var arrival = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var at = arrival;
+        var seconds = double.NaN;
+        var raw = payload.GetValueOrDefault("iat");
+        if (raw is long whole) seconds = whole;
+        else if (raw is double fraction) seconds = fraction;
+        if (double.IsFinite(seconds) && seconds > 0 && seconds < 253_402_300_799) at = Math.Min(arrival, (long)(seconds * 1000));
+        return at + 60_000;
+    }
+
+    List<string> SessionsFor(string eventType, Dictionary<string, string> subject, long cutoffMs)
+    {
+        var found = SessionsFor(eventType, subject);
+        found.RemoveAll(localId => _index.TrackedAt(localId) is { } tracked && tracked > cutoffMs);
+        return found;
     }
 
     List<string> SessionsFor(string eventType, Dictionary<string, string> subject)

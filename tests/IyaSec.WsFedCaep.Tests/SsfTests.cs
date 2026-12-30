@@ -218,7 +218,7 @@ public class SsfTests
             ctx.Response.Close();
         }
 
-        public string Put(string eventType, Dictionary<string, object?> sub, Dictionary<string, object?>? extra, RSA? key, string aud, string iss)
+        public string Put(string eventType, Dictionary<string, object?> sub, Dictionary<string, object?>? extra, RSA? key, string aud, string iss, object? iat = null)
         {
             var jti = B64(RandomNumberGenerator.GetBytes(16));
             extra ??= new Dictionary<string, object?>();
@@ -228,7 +228,7 @@ public class SsfTests
             key ??= Key;
             var payload = new Dictionary<string, object?>
             {
-                ["iss"] = iss, ["aud"] = aud, ["jti"] = jti, ["iat"] = 1,
+                ["iss"] = iss, ["aud"] = aud, ["jti"] = jti, ["iat"] = iat ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 ["sub_id"] = sub, ["events"] = new Dictionary<string, object?> { [eventType] = extra },
             };
             lock (_gate) _queue[jti] = SignJws(payload, key, null);
