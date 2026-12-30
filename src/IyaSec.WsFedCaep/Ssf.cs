@@ -4,7 +4,6 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 #if IYA_PEP
 using IyaSec.IyaPep;
 #endif
@@ -538,7 +537,6 @@ public sealed class ReceiverOptions
 
 public static class Jws
 {
-    static readonly Regex B64Url = new("^[A-Za-z0-9_-]*$", RegexOptions.Compiled);
     static IReadOnlyList<string> Supported => SignatureAlgorithms.Jws;
 
     public static (Dictionary<string, object?> header, Dictionary<string, object?> payload) Verify(string token, IReadOnlyList<Dictionary<string, object?>> keys)
@@ -581,26 +579,20 @@ public static class Jws
             var suffix = kid == "" ? "" : " with kid " + kid;
             throw new WsFedException("signature", "the transmitter publishes no " + kty + " signing key" + suffix);
         }
-        var data = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
         var signature = B64(parts[2], "signature");
-        foreach (var jwk in candidates)
-        {
-            if (VerifyOne(jwk, alg, data, signature)) return (header, payload);
-        }
+        // The key rules stay here, above both providers; JsonWebTokenHandler then parses and
+        // verifies the token with the keys that pass them (JoseProviders, AlgorithmTable).
+        var fitting = candidates
+            .Select(jwk => (Func<string, string?>)(name => jwk.GetValueOrDefault(name) as string))
+            .Where(member => SignatureAlgorithms.JwkFits(alg, member, signature))
+            .ToList();
+        if (JoseProviders.VerifyCompact(token, alg, fitting) >= 0) return (header, payload);
         throw new WsFedException("signature", "the SET's signature does not verify against the transmitter's keys");
     }
 
-    /// <summary>One published key against the signature, by every algorithm in <see cref="SignatureAlgorithms.Jws"/>.</summary>
-    static bool VerifyOne(Dictionary<string, object?> jwk, string alg, byte[] data, byte[] signature) =>
-        SignatureAlgorithms.VerifyJws(alg, name => jwk.GetValueOrDefault(name) as string, data, signature);
-
-    static byte[] B64(string value, string what)
-    {
-        if (!B64Url.IsMatch(value)) throw new WsFedException("signature", "the SET's " + what + " is not base64url");
-        var pad = value.Length % 4 == 0 ? "" : new string('=', 4 - (value.Length % 4));
-        try { return Convert.FromBase64String(value.Replace('-', '+').Replace('_', '/') + pad); }
-        catch (Exception ex) { throw new WsFedException("signature", "the SET's " + what + " is not base64url", ex); }
-    }
+    /// <summary>Strict base64url (RFC 7515 section 2): the URL-safe alphabet, no padding, and zero unused bits.</summary>
+    static byte[] B64(string value, string what) =>
+        SignatureAlgorithms.B64Url(value) ?? throw new WsFedException("signature", "the SET's " + what + " is not base64url");
 }
 
 public sealed class SignalsReceiver
