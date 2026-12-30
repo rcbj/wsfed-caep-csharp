@@ -36,9 +36,15 @@ public class SsfTests
     internal sealed class MemLog : ISignalsLog
     {
         public List<string> Errors { get; } = new();
-        public void Info(string message) { }
-        public void Warn(string message) { }
-        public void Error(string message) { lock (Errors) Errors.Add(message); }
+        // Every line, any level.
+        public List<string> Lines { get; } = new();
+        public void Info(string message) { lock (Lines) Lines.Add(message); }
+        public void Warn(string message) { lock (Lines) Lines.Add(message); }
+        public void Error(string message)
+        {
+            lock (Errors) Errors.Add(message);
+            lock (Lines) Lines.Add(message);
+        }
     }
 
     internal sealed class Stub : IDisposable
@@ -50,9 +56,16 @@ public class SsfTests
         public List<string> Acked { get; } = new();
         public Dictionary<string, object?> Errs { get; } = new();
         public int Created;
+        public int JwksFetches;
         public List<Dictionary<string, object?>> Streams { get; } = new();
         public List<Dictionary<string, object?>> Verifications { get; } = new();
         public int VerifyStatus = 204;
+        // Off unless a test asks: the Add/Remove Subject endpoints, and what they were sent.
+        public bool PublishSubjects;
+        // Subject calls wait on this while it is reset.
+        public readonly ManualResetEventSlim SubjectHold = new(true);
+        public readonly ManualResetEventSlim SubjectEntered = new(false);
+        public List<(bool Add, string Sub)> SubjectCalls { get; } = new();
         public RSA Key { get; } = RSA.Create(2048);
         public RSA Other { get; } = RSA.Create(2048);
         public Dictionary<string, object?> Jwk { get; }
@@ -123,9 +136,24 @@ public class SsfTests
                         ["verification_endpoint"] = Url + "/ssf/verify",
                         ["delivery_methods_supported"] = new[] { "urn:ietf:rfc:8936" },
                     };
+                    if (PublishSubjects)
+                    {
+                        ((Dictionary<string, object?>)body)["add_subject_endpoint"] = Url + "/ssf/subjects:add";
+                        ((Dictionary<string, object?>)body)["remove_subject_endpoint"] = Url + "/ssf/subjects:remove";
+                    }
+                }
+                else if (path.StartsWith("/ssf/subjects:", StringComparison.Ordinal) && ctx.Request.HttpMethod == "POST")
+                {
+                    var subject = parsed?.GetValueOrDefault("subject") as Dictionary<string, object?>;
+                    var who = subject?.GetValueOrDefault("sub") as string ?? subject?.GetValueOrDefault("email") as string ?? "";
+                    SubjectEntered.Set();
+                    SubjectHold.Wait(TimeSpan.FromSeconds(30));
+                    SubjectCalls.Add((path.EndsWith("add", StringComparison.Ordinal), who));
+                    body = new Dictionary<string, object?>();
                 }
                 else if (path == "/jwks")
                 {
+                    Interlocked.Increment(ref JwksFetches);
                     body = new Dictionary<string, object?> { ["keys"] = new[] { Jwk } };
                 }
                 else if (path == "/ssf/stream" && ctx.Request.HttpMethod == "GET")
@@ -198,7 +226,7 @@ public class SsfTests
             ctx.Response.Close();
         }
 
-        public string Put(string eventType, Dictionary<string, object?> sub, Dictionary<string, object?>? extra, RSA? key, string aud, string iss)
+        public string Put(string eventType, Dictionary<string, object?> sub, Dictionary<string, object?>? extra, RSA? key, string aud, string iss, object? iat = null)
         {
             var jti = B64(RandomNumberGenerator.GetBytes(16));
             extra ??= new Dictionary<string, object?>();
@@ -208,7 +236,7 @@ public class SsfTests
             key ??= Key;
             var payload = new Dictionary<string, object?>
             {
-                ["iss"] = iss, ["aud"] = aud, ["jti"] = jti, ["iat"] = 1,
+                ["iss"] = iss, ["aud"] = aud, ["jti"] = jti, ["iat"] = iat ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 ["sub_id"] = sub, ["events"] = new Dictionary<string, object?> { [eventType] = extra },
             };
             lock (_gate) _queue[jti] = SignJws(payload, key, null);

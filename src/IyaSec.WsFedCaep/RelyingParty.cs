@@ -55,6 +55,15 @@ public sealed class RelyingParty
 #endif
     readonly IReplayCache _replay;
 
+    /// <summary>
+    /// Whether the replay cache is also checked, and written, under the raw key
+    /// (<c>issuer + " " + assertion id</c>) that versions before the hashed key used. On by
+    /// default, so a cache shared with processes of an earlier version refuses a replay across
+    /// a rolling upgrade; turn it off once every process runs this version and the entries
+    /// under raw keys have expired.
+    /// </summary>
+    public bool LegacyReplayKeys { get; set; } = true;
+
     RelyingParty(Resolved config, IReplayCache? replay)
     {
         Config = config;
@@ -274,6 +283,7 @@ public sealed class RelyingParty
             ClockSkewMs = Config.ClockSkewMs,
             WantAssertionsEncrypted = Config.WantAssertionsEncrypted,
             Replay = _replay,
+            LegacyReplayKeys = LegacyReplayKeys,
         });
         if (hasId) token.RequestId = gotId;
         if (wctx.TryGetValue("ru", out var ru)) token.RelayState = ru;

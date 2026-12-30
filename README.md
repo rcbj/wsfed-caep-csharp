@@ -57,6 +57,8 @@ Build **one `RelyingParty` and one `SignalsReceiver` per process** and share the
 | The back channel | Yes | One `HttpClient` per trust setting, reused for every call, its connections recycled every two minutes. `RefreshMetadata` and the receiver's calls block the calling thread; `RefreshMetadataAsync` does not. |
 | `Login`, `LoginRequest` | No | Values for one sign-in. |
 
+The session index seals each record (AES-256-GCM, a random key held only in memory) under hashed keys and caps a tracked session at 30 days (set it to at least your own session lifetime; an expired session leaves the stream with a Remove Subject); the replay cache is given a SHA-256 of the issuer and assertion id, never the raw pair. [Session and replay state](docs/token-cache.md) lists every default.
+
 ## Tests
 
 ```bash
@@ -79,7 +81,7 @@ The demo image carries the file from build time: the Dockerfile copies `demo/` a
 
 ## Live sign-in
 
-`python3 scripts/live_iya_sts.py` is the live half, on the host's Python. It starts a fresh iya-sts (main, memory mode, no persistence, no clustering) unless `IYA_STS_URL` is already set; `IYA_STS_IMAGE` starts one from an image you already have. It follows the install order: it copies the checkout to a scratch build context, points that copy's `demo/wsfed.json` at this iya-sts and demo port (leaving `idpCa` as written), builds the demo image, runs `wsfed-caep generate-keys` inside it, runs `scripts/configure_iya_sts.py` on the host (standard library only), which writes the trust chain where `idpCa` names it, builds the image again so it carries that chain, and runs it. It never fetches or mounts a CA for the demo; only the key pair and the IdP metadata are mounted. The .NET SDK never runs on the host. The script signs in through `/authn-api`, emits credential-change, then session-revoked, and requires `GET /live-status` to show both. That JSON is `signedIn`, `subject`, `receiver`, and `events` of `type` and `jti`. It has no tokens. session-revoked leaves `signedIn` false. The last thing it prints is JSON with `"ok": true`.
+`python3 scripts/live_iya_sts.py` is the live half, on the host's Python. It starts a fresh iya-sts (main, memory mode, no persistence, no clustering) unless `IYA_STS_URL` is already set; `IYA_STS_IMAGE` starts one from an image you already have. It follows the install order: it copies the checkout to a scratch build context, points that copy's `demo/wsfed.json` at this iya-sts and demo port (leaving `idpCa` as written), builds the demo image, runs `wsfed-caep generate-keys` inside it, runs `scripts/configure_iya_sts.py` on the host (standard library only), which writes the trust chain where `idpCa` names it, builds the image again so it carries that chain, and runs it. It never fetches or mounts a CA for the demo; only the key pair and the IdP metadata are mounted. The .NET SDK never runs on the host. The script signs in through `/authn-api`, emits credential-change, then session-revoked, then RISC account-disabled, and requires `GET /live-status` to show all three. That JSON is `signedIn`, `subject`, `receiver`, and `events` of `type` and `jti`. It has no tokens. account-disabled leaves `signedIn` false. The last thing it prints is JSON with `"ok": true`.
 
 ```sh
 python3 scripts/live_iya_sts.py
@@ -88,7 +90,7 @@ IYA_STS_IMAGE=iya-sts-live:main LIVE_STS_PORT=18525 LIVE_DEMO_PORT=18625 python3
 
 The defaults are 18525 for iya-sts and 18625 for the demo. Do not bind host ports 3000, 8081, or 18481 to 18495. The containers are `iya-sts-live-wsfed-caep-csharp` and `wsfed-caep-csharp-live-demo`, and the script removes both. Secrets reach `docker run` as `-e NAME`, never on the command line.
 
-iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. The CAEP session-revoked subject names the sign-on session, so the index finds nobody. The demo ends its one session from the event handler (`App.Remember` in `demo/IyaSec.WsFed.Demo/App.cs`). That is demo code.
+iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. The CAEP session-revoked subject names the sign-on session, so the index may find nobody, and then the event ends no session: a session-revoked narrows to the provider session it names and never widens to the person. The live check requires the event to be received.
 
 [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) runs `docker build --target test .` and then the live script at 07:38 UTC (`38 7 * * *`), and on `workflow_dispatch`. Push and pull-request CI stays in `tests.yml`.
 

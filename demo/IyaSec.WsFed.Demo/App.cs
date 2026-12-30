@@ -116,47 +116,17 @@ public sealed class App
 
     /// <summary>
     /// Records an accepted Shared Signals event for GET /live-status; every
-    /// signed-in user sees the list. iya-sts main sets the WS-Federation
-    /// assertion's SessionIndex to the assertion id, while the CAEP
-    /// session-revoked subject names the sign-on session, so the index finds
-    /// nobody and the end callback is not asked to drop this login. Then this
-    /// demo ends the sessions of the PERSON (or email) the event names, and
-    /// nobody else's.
+    /// signed-in user sees the list. Which sessions an event ends is the
+    /// receiver's decision alone: a session-revoked that matched no tracked
+    /// provider session ends nothing here.
     /// </summary>
     public void Remember(SignalEvent evt)
     {
-        var receiver = Receiver;
-        List<string> ended;
         lock (_sessions)
         {
             _events.Enqueue((evt.Type, evt.Jti));
             while (_events.Count > MaxLiveEvents) _events.Dequeue();
-            ended = UnmatchedRevocation(evt, _sessions.Select(pair => (pair.Key, pair.Value.Login)));
-            foreach (var id in ended) _sessions.Remove(id);
         }
-        foreach (var id in ended) receiver?.Untrack(id);
-    }
-
-    /// <summary>
-    /// The local sessions a session-revoked that matched no provider session is
-    /// about: those of the person, or else the email, its subject names. An
-    /// event that names neither, or names someone not signed in here, ends nothing.
-    /// </summary>
-    public static List<string> UnmatchedRevocation(SignalEvent evt, IEnumerable<(string Sid, Login Login)> sessions)
-    {
-        var found = new List<string>();
-        if (evt.Type != Events.Catalog["session_revoked"] || evt.Sessions.Count > 0) return found;
-        evt.Subject.TryGetValue("person", out var person);
-        evt.Subject.TryGetValue("email", out var email);
-        if (string.IsNullOrEmpty(person) && string.IsNullOrEmpty(email)) return found;
-        foreach (var (sid, login) in sessions)
-        {
-            var tracked = MemorySessionIndex.TrackedFrom(sid, login, null, null);
-            var samePerson = !string.IsNullOrEmpty(person) && tracked.Person == person;
-            var sameEmail = !string.IsNullOrEmpty(email) && tracked.Email.Equals(email, StringComparison.OrdinalIgnoreCase);
-            if (samePerson || sameEmail) found.Add(sid);
-        }
-        return found;
     }
 
     // The signed-in user of a session id, or null when there is none or it has expired.

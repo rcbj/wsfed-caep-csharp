@@ -4,7 +4,6 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 #if IYA_PEP
 using IyaSec.IyaPep;
 #endif
@@ -81,6 +80,9 @@ public static class Events
         }
         var one = Simple(item, issuer);
         if (one.GetValueOrDefault("sub") is { Length: > 0 } sub) result["person"] = sub;
+        // A bare opaque identifier names the person (their sub), never a
+        // session: only a complex subject's "session" names one.
+        else if (one.GetValueOrDefault("opaque") is { Length: > 0 } bare) result["person"] = bare;
         if (one.GetValueOrDefault("email") is { Length: > 0 } mail) result["email"] = mail;
         return result;
     }
@@ -122,82 +124,385 @@ public sealed class Session
     public string Email { get; set; } = "";
     public string IdPSession { get; set; } = "";
     public DateTimeOffset? ExpiresAt { get; set; }
+
+    /// <summary>Names no person, address or session.</summary>
+    public override string ToString() => "Session([redacted])";
 }
 
+/// <summary>
+/// The sessions the Shared Signals receiver tracks. Each record is sealed (AES-256-GCM,
+/// <see cref="TokenCacheEnvelope"/>) under a random key held only in this process's memory, and
+/// kept under the HMAC-SHA-256 of its local id; the person, address and IdP session it is found
+/// by are kept only as HMACs, so a lookup hashes what it is asked for. A record is live until its
+/// <c>SessionNotOnOrAfter</c>, and never longer than <see cref="TokenCacheOptions.AbsoluteLifetime"/>
+/// (30 days by default, <c>0</c> for no cap), checked at read: set that cap to at least the
+/// application's own session lifetime, or a session without <c>SessionNotOnOrAfter</c> stops being
+/// found by a Shared Signals event while the application still honours it. A record that expires
+/// or that the bound drops (an expired one first, otherwise the oldest added) is raised on <see cref="Dropped"/>, which the
+/// receiver turns into a Remove Subject as untracking does. <see cref="Add"/> keeps a sealed copy,
+/// never the caller's <see cref="Session"/>.
+/// </summary>
 public sealed class MemorySessionIndex
 {
+    sealed class Held
+    {
+        public string Sealed = "";
+        public string Person = "";
+        public string Email = "";
+        public string IdPSession = "";
+        public long Until;
+        // When this index first tracked the session (Unix ms): an event
+        // ends only sessions tracked at or before its cut-off.
+        public long Tracked;
+        public LinkedListNode<string>? Node;
+    }
+
+    const string Space = "wsfed-session-index";
     readonly object _gate = new();
-    readonly Dictionary<string, Session> _sessions = new();
+    readonly Dictionary<string, Held> _sessions = new(StringComparer.Ordinal);
+    // The order sessions were added in: the bound drops the head, and a
+    // removal unlinks its node, both in constant time.
+    readonly LinkedList<string> _order = new();
+    // The sessions with an expiry, earliest first (an item whose session has
+    // gone or changed is stale and skipped): the bound drops an expired
+    // session before a live one.
+    readonly PriorityQueue<(string Slot, long Until), long> _expiring = new();
+    // How many sessions each hashed person and hashed address has, so "has
+    // this person another session?" costs nothing.
+    readonly Dictionary<string, int> _people = new(StringComparer.Ordinal);
+    readonly Dictionary<string, int> _emails = new(StringComparer.Ordinal);
     readonly int _max;
+    readonly TokenCacheOptions _options;
+    readonly MemoryCacheKeyProvider _keys = new();
     static readonly string[] MailAttributes =
     {
         "urn:oid:0.9.2342.19200300.100.1.3", "mail", "email",
         "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
     };
 
-    public MemorySessionIndex(int maxEntries = 0) { _max = maxEntries <= 0 ? 100000 : maxEntries; }
+    public MemorySessionIndex(int maxEntries = 0) : this(maxEntries, null) { }
+
+    /// <summary>An index of at most <paramref name="maxEntries"/> sessions, with this absolute lifetime cap.</summary>
+    public MemorySessionIndex(int maxEntries, TokenCacheOptions? options)
+    {
+        _max = maxEntries <= 0 ? 100000 : maxEntries;
+        _options = options ?? new TokenCacheOptions();
+    }
+
+    /// <summary>
+    /// Raised, outside the index's lock, with each record that expired or that the bound dropped
+    /// (never for <see cref="Remove"/> or <see cref="Take"/>).
+    /// </summary>
+    public event Action<Session>? Dropped;
+
+    // A test's clock for the first-tracked time; null is the real one.
+    internal Func<long>? TrackClock { get; set; }
 
     public void Add(Session session)
     {
+        var email = session.Email.ToLowerInvariant();
+        var slot = Hash(session.LocalId);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var until = long.MaxValue;
+        if (session.ExpiresAt != null) until = session.ExpiresAt.Value.ToUnixTimeMilliseconds();
+        if (_options.AbsoluteLifetime > TimeSpan.Zero) until = Math.Min(until, now + (long)_options.AbsoluteLifetime.TotalMilliseconds);
+        var held = new Held
+        {
+            Sealed = Seal(slot, session.LocalId, session.Person, email, session.IdPSession, session.ExpiresAt),
+            Person = session.Person == "" ? "" : Hash("p\0" + session.Person),
+            Email = email == "" ? "" : Hash("e\0" + email),
+            IdPSession = session.IdPSession == "" ? "" : Hash("i\0" + session.IdPSession),
+            Until = until,
+            Tracked = TrackClock?.Invoke() ?? now,
+        };
+        var dropped = new List<(string Slot, string Sealed)>();
         lock (_gate)
         {
-            if (_sessions.Count >= _max && !_sessions.ContainsKey(session.LocalId))
+            if (_sessions.TryGetValue(slot, out var previous))
             {
-                var now = DateTimeOffset.UtcNow;
-                foreach (var key in _sessions.Where(pair => pair.Value.ExpiresAt != null && pair.Value.ExpiresAt <= now).Select(pair => pair.Key).ToList())
-                    _sessions.Remove(key);
-                while (_sessions.Count >= _max)
-                {
-                    var first = _sessions.Keys.First();
-                    _sessions.Remove(first);
-                }
+                held.Node = previous.Node;
+                // The first-tracked time survives a re-add of the same sign-in
+                // (the same person and IdP session); a local id reused for
+                // another sign-in is tracked from now.
+                if (previous.Person == held.Person && previous.IdPSession == held.IdPSession) held.Tracked = previous.Tracked;
+                Count(previous, -1);
             }
-            if (session.Email != "") session.Email = session.Email.ToLowerInvariant();
-            _sessions[session.LocalId] = session;
+            else
+            {
+                while (_sessions.Count >= _max && Victim(now) is { } victim)
+                {
+                    if (_sessions.TryGetValue(victim, out var gone)) dropped.Add((victim, gone.Sealed));
+                    Drop(victim);
+                }
+                held.Node = _order.AddLast(slot);
+            }
+            _sessions[slot] = held;
+            Count(held, 1);
+            if (until != long.MaxValue) _expiring.Enqueue((slot, until), until);
+            if (_expiring.Count > 2 * _sessions.Count + 1024) Reindex();
+        }
+        Raise(dropped);
+    }
+
+    // What the bound drops: the session that expired first, when one has;
+    // otherwise the oldest added. Under _gate.
+    string? Victim(long now)
+    {
+        while (_expiring.TryPeek(out var item, out _))
+        {
+            if (!_sessions.TryGetValue(item.Slot, out var held) || held.Until != item.Until)
+            {
+                _expiring.Dequeue();
+                continue;
+            }
+            if (item.Until <= now)
+            {
+                _expiring.Dequeue();
+                return item.Slot;
+            }
+            break;
+        }
+        return _order.First?.Value;
+    }
+
+    void Reindex()
+    {
+        _expiring.Clear();
+        foreach (var (slot, held) in _sessions)
+        {
+            if (held.Until != long.MaxValue) _expiring.Enqueue((slot, held.Until), held.Until);
         }
     }
 
-    public void Remove(string localId) { lock (_gate) _sessions.Remove(localId); }
+    void Count(Held held, int by)
+    {
+        Bump(_people, held.Person, by);
+        Bump(_emails, held.Email, by);
+    }
 
-    /// <summary>Tracked and not past its expiry. An expired row is dropped.</summary>
-    public bool Contains(string localId) => Find(session => session.LocalId == localId).Contains(localId);
+    static void Bump(Dictionary<string, int> counts, string key, int by)
+    {
+        if (key.Length == 0) return;
+        var next = counts.GetValueOrDefault(key) + by;
+        if (next <= 0) counts.Remove(key);
+        else counts[key] = next;
+    }
+
+    /// <summary>Whether the index holds a session of this person (an expired one not yet dropped counts).</summary>
+    internal bool HoldsPerson(string person)
+    {
+        var key = Hash("p\0" + person);
+        lock (_gate) return _people.ContainsKey(key);
+    }
+
+    /// <summary>Whether the index holds a session for this address (an expired one not yet dropped counts).</summary>
+    internal bool HoldsEmail(string email)
+    {
+        var key = Hash("e\0" + email.ToLowerInvariant());
+        lock (_gate) return _emails.ContainsKey(key);
+    }
+
+    public void Remove(string localId)
+    {
+        var slot = Hash(localId);
+        lock (_gate) Drop(slot);
+    }
+
+    /// <summary>
+    /// Tracked and not past its expiry. An expired row is left in place, for the next lookup to
+    /// drop through <see cref="Dropped"/> or for <see cref="Take"/> to return.
+    /// </summary>
+    public bool Contains(string localId)
+    {
+        var slot = Hash(localId);
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(slot, out var held)) return false;
+            return held.Until > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+    }
+
+    /// <summary>
+    /// Takes the session only while the index still tracks it from at or
+    /// before <paramref name="cutoffMs"/>: false when the local id now holds a
+    /// sign-in tracked after it (re-added since it was selected), which stays.
+    /// True when it was taken, or is no longer held.
+    /// </summary>
+    internal bool TakeIfTrackedBy(string localId, long cutoffMs, out Session? taken)
+    {
+        var slot = Hash(localId);
+        Held? held;
+        taken = null;
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(slot, out held)) return true;
+            if (held.Tracked > cutoffMs) return false;
+            Drop(slot);
+        }
+        taken = Open(slot, held.Sealed);
+        return true;
+    }
 
     /// <summary>Removes the row even when it has expired, so untrack always forgets it.</summary>
     public Session? Take(string localId)
     {
+        var slot = Hash(localId);
+        Held? held;
         lock (_gate)
         {
-            if (!_sessions.TryGetValue(localId, out var session)) return null;
-            _sessions.Remove(localId);
-            return session;
+            if (!_sessions.TryGetValue(slot, out held)) return null;
+            Drop(slot);
         }
+        return Open(slot, held.Sealed);
     }
 
-    public List<string> ByPerson(string person) => Find(session => session.Person == person);
+    public List<string> ByPerson(string person)
+    {
+        var wanted = Hash("p\0" + person);
+        return Find(session => session.Person == wanted);
+    }
+
     public List<string> ByEmail(string email)
     {
-        var wanted = email.ToLowerInvariant();
+        var wanted = Hash("e\0" + email.ToLowerInvariant());
         return Find(session => session.Email == wanted);
     }
-    public List<string> ByIdPSession(string idpSession) => Find(session => session.IdPSession == idpSession);
 
-    List<string> Find(Func<Session, bool> match)
+    public List<string> ByIdPSession(string idpSession)
     {
+        var wanted = Hash("i\0" + idpSession);
+        return Find(session => session.IdPSession == wanted);
+    }
+
+    /// <summary>
+    /// Every session of the people who own this provider session's sessions, and the provider
+    /// session's own sessions (one with no known owner still ends).
+    /// </summary>
+    internal List<string> ByOwnersOfIdPSession(string idpSession)
+    {
+        var wanted = Hash("i\0" + idpSession);
+        HashSet<string> owners;
         lock (_gate)
         {
-            var now = DateTimeOffset.UtcNow;
-            var list = new List<string>();
-            foreach (var pair in _sessions.ToList())
-            {
-                if (pair.Value.ExpiresAt != null && pair.Value.ExpiresAt <= now)
-                {
-                    _sessions.Remove(pair.Key);
-                    continue;
-                }
-                if (match(pair.Value)) list.Add(pair.Key);
-            }
-            return list;
+            owners = _sessions.Values.Where(held => held.IdPSession == wanted && held.Person != "").Select(held => held.Person).ToHashSet(StringComparer.Ordinal);
         }
+        // The provider session's own sessions too, so one with no known owner
+        // still ends.
+        if (owners.Count == 0) return Find(session => session.IdPSession == wanted);
+        return Find(session => session.IdPSession == wanted || owners.Contains(session.Person));
+    }
+
+    // The matches are opened (one decryption each) to give back their local
+    // ids; the others are compared by hash only.
+    List<string> Find(Func<Held, bool> match)
+    {
+        var matched = new List<(string Slot, string Sealed)>();
+        var dropped = new List<(string Slot, string Sealed)>();
+        lock (_gate)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            for (var node = _order.First; node != null;)
+            {
+                var next = node.Next;
+                if (_sessions.TryGetValue(node.Value, out var value))
+                {
+                    if (value.Until <= now)
+                    {
+                        dropped.Add((node.Value, value.Sealed));
+                        Drop(node.Value);
+                    }
+                    else if (match(value))
+                    {
+                        matched.Add((node.Value, value.Sealed));
+                    }
+                }
+                node = next;
+            }
+        }
+        Raise(dropped);
+        var list = new List<string>();
+        foreach (var (slot, sealedRecord) in matched)
+        {
+            if (Open(slot, sealedRecord) is { } session) list.Add(session.LocalId);
+        }
+        return list;
+    }
+
+    void Drop(string slot)
+    {
+        if (!_sessions.Remove(slot, out var held)) return;
+        if (held.Node != null) _order.Remove(held.Node);
+        Count(held, -1);
+    }
+
+    void Raise(List<(string Slot, string Sealed)> dropped)
+    {
+        var handler = Dropped;
+        if (handler == null) return;
+        foreach (var (slot, sealedRecord) in dropped)
+        {
+            if (Open(slot, sealedRecord) is { } session) handler(session);
+        }
+    }
+
+    string Hash(string value) => TokenCacheSlots.Session(_keys, value);
+
+    string Seal(string slot, string localId, string person, string email, string idpSession, DateTimeOffset? expiresAt)
+    {
+        var doc = new System.Text.Json.Nodes.JsonObject
+        {
+            ["l"] = localId, ["p"] = person, ["e"] = email, ["i"] = idpSession,
+        };
+        if (expiresAt != null) doc["x"] = expiresAt.Value.ToUnixTimeMilliseconds();
+        var plain = System.Text.Encoding.UTF8.GetBytes(doc.ToJsonString());
+        try
+        {
+            return TokenCacheEnvelope.Seal(_keys, Space, slot, plain);
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    Session? Open(string slot, string sealedRecord)
+    {
+        var plain = TokenCacheEnvelope.Open(_keys, Space, slot, sealedRecord);
+        if (plain == null) return null;
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(plain) is not System.Text.Json.Nodes.JsonObject doc) return null;
+            DateTimeOffset? expires = doc["x"] is { } x ? DateTimeOffset.FromUnixTimeMilliseconds(x.GetValue<long>()) : null;
+            return new Session
+            {
+                LocalId = doc["l"]?.GetValue<string>() ?? "",
+                Person = doc["p"]?.GetValue<string>() ?? "",
+                Email = doc["e"]?.GetValue<string>() ?? "",
+                IdPSession = doc["i"]?.GetValue<string>() ?? "",
+                ExpiresAt = expires,
+            };
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    /// <summary>Says how many sessions, never whose.</summary>
+    public override string ToString()
+    {
+        lock (_gate) return "MemorySessionIndex(" + _sessions.Count + " sessions)";
+    }
+
+    /// <summary>When the index first tracked this session (Unix ms), or null when it holds none.</summary>
+    internal long? TrackedAt(string localId)
+    {
+        var slot = Hash(localId);
+        lock (_gate) return _sessions.TryGetValue(slot, out var held) ? held.Tracked : null;
     }
 
     public static Session TrackedFrom(string localId, Login? login, string? subjectAttribute, DateTimeOffset? expiresAt)
@@ -276,7 +581,6 @@ public sealed class ReceiverOptions
 
 public static class Jws
 {
-    static readonly Regex B64Url = new("^[A-Za-z0-9_-]*$", RegexOptions.Compiled);
     static IReadOnlyList<string> Supported => SignatureAlgorithms.Jws;
 
     public static (Dictionary<string, object?> header, Dictionary<string, object?> payload) Verify(string token, IReadOnlyList<Dictionary<string, object?>> keys)
@@ -301,6 +605,14 @@ public static class Jws
         }
         if (header.ContainsKey("crit"))
             throw new WsFedException("signature", "the SET's header has a crit member this receiver does not understand");
+        // A date the token library cannot read would fail the signature check
+        // and send the receiver to fetch the keys again: refused here instead,
+        // as a malformed SET.
+        foreach (var claim in new[] { "iat", "nbf", "exp" })
+        {
+            if (payload.TryGetValue(claim, out var date) && date is double fraction && !(double.IsFinite(fraction) && fraction > -9.2e18 && fraction < 9.2e18))
+                throw new WsFedException("validation", "the SET's " + claim + " is a number this receiver cannot read");
+        }
         var kid = header.GetValueOrDefault("kid") as string ?? "";
         var kty = SignatureAlgorithms.JwsKeyType(alg)!;
         var candidates = new List<Dictionary<string, object?>>();
@@ -319,26 +631,20 @@ public static class Jws
             var suffix = kid == "" ? "" : " with kid " + kid;
             throw new WsFedException("signature", "the transmitter publishes no " + kty + " signing key" + suffix);
         }
-        var data = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
         var signature = B64(parts[2], "signature");
-        foreach (var jwk in candidates)
-        {
-            if (VerifyOne(jwk, alg, data, signature)) return (header, payload);
-        }
+        // The key rules stay here, above both providers; JsonWebTokenHandler then parses and
+        // verifies the token with the keys that pass them (JoseProviders, AlgorithmTable).
+        var fitting = candidates
+            .Select(jwk => (Func<string, string?>)(name => jwk.GetValueOrDefault(name) as string))
+            .Where(member => SignatureAlgorithms.JwkFits(alg, member, signature))
+            .ToList();
+        if (JoseProviders.VerifyCompact(token, alg, fitting) >= 0) return (header, payload);
         throw new WsFedException("signature", "the SET's signature does not verify against the transmitter's keys");
     }
 
-    /// <summary>One published key against the signature, by every algorithm in <see cref="SignatureAlgorithms.Jws"/>.</summary>
-    static bool VerifyOne(Dictionary<string, object?> jwk, string alg, byte[] data, byte[] signature) =>
-        SignatureAlgorithms.VerifyJws(alg, name => jwk.GetValueOrDefault(name) as string, data, signature);
-
-    static byte[] B64(string value, string what)
-    {
-        if (!B64Url.IsMatch(value)) throw new WsFedException("signature", "the SET's " + what + " is not base64url");
-        var pad = value.Length % 4 == 0 ? "" : new string('=', 4 - (value.Length % 4));
-        try { return Convert.FromBase64String(value.Replace('-', '+').Replace('_', '/') + pad); }
-        catch (Exception ex) { throw new WsFedException("signature", "the SET's " + what + " is not base64url", ex); }
-    }
+    /// <summary>Strict base64url (RFC 7515 section 2): the URL-safe alphabet, no padding, and zero unused bits.</summary>
+    static byte[] B64(string value, string what) =>
+        SignatureAlgorithms.B64Url(value) ?? throw new WsFedException("signature", "the SET's " + what + " is not base64url");
 }
 
 public sealed class SignalsReceiver
@@ -407,6 +713,9 @@ public sealed class SignalsReceiver
         _eventsRequested = (opts.EventsRequested ?? Events.DefaultRequested).ToList();
         _endOn = (opts.EndOn ?? Events.DefaultEnding).ToList();
         _index = opts.Index ?? new MemorySessionIndex();
+        // A session that expires in the index (or that its bound drops) leaves
+        // the stream as an untracked one does.
+        _index.Dropped += SubjectsGone;
         _subjectAttribute = opts.SubjectAttribute;
         _description = opts.Description;
         _pollIntervalMs = opts.PollIntervalMs == 0 ? 5000 : opts.PollIntervalMs;
@@ -450,8 +759,17 @@ public sealed class SignalsReceiver
     public void Track(string localId, Login? login, DateTimeOffset? expiresAt = null)
     {
         var session = MemorySessionIndex.TrackedFrom(localId, login, _subjectAttribute, expiresAt);
-        _index.Add(session);
-        SubjectCall(true, session);
+        // The add and its Add Subject call, and a removal and its decision to
+        // send Remove Subject, are one step each under _trackGate, and the
+        // calls leave in the order they were queued: a Remove decided while
+        // this person had no session is never sent after the Add of a session
+        // tracked meanwhile.
+        lock (_trackGate)
+        {
+            _index.Add(session);
+            QueueSubject(true, session);
+        }
+        SendSubjectCalls();
     }
 
     public void Untrack(string localId) => Forget(localId);
@@ -650,6 +968,7 @@ public sealed class SignalsReceiver
 
     public bool PollOnce()
     {
+        SendSubjectCalls();
         Flight current;
         var owner = false;
         lock (_pollGate)
@@ -791,22 +1110,35 @@ public sealed class SignalsReceiver
             object? sub = payload.GetValueOrDefault("sub_id");
             if (sub == null && pair.Value is Dictionary<string, object?> bodyMap) sub = bodyMap.GetValueOrDefault("subject");
             var subject = Events.SubjectOf(sub, issuer);
-            var sessions = SessionsFor(pair.Key, subject);
+            var cutoff = Cutoff(payload);
+            var sessions = SessionsFor(pair.Key, subject, cutoff, out var newer);
             var ends = _endOn.Contains(pair.Key) && sessions.Count > 0;
+            if (ends)
+            {
+                BeforeEnding?.Invoke();
+                // The library's own removals first, so the sessions end
+                // whatever the application's callback does. Each is taken
+                // only if the index still tracks it from at or before the
+                // cut-off: a sign-in re-added under the same local id since it
+                // was selected is newer than the event, and stays.
+                newer += sessions.RemoveAll(localId => !Forget(localId, cutoff));
+                ends = sessions.Count > 0;
+            }
+            // One line per event, a count only, so a lagging clock or a wrong iat shows.
+            if (newer > 0) _log.Info("ssf: kept " + newer + " session(s) signed in after the " + pair.Key + " event's cut-off");
             var evt = new SignalEvent { Type = pair.Key, Payload = pair.Value, Subject = subject, Jti = jti, Sessions = sessions, Ended = ends };
             if (payload.GetValueOrDefault("iat") is double d) evt.Iat = d;
             else if (payload.GetValueOrDefault("iat") is long n) evt.Iat = n;
             if (payload.GetValueOrDefault("txn") is string txn) evt.Txn = txn;
             if (ends)
             {
+                // A callback that throws is logged, and the SET is still
+                // acknowledged.
                 try { _onEnd(sessions, evt); }
                 catch (Exception ex)
                 {
-                    _log.Error("ssf: onEndSessions threw for " + pair.Key + " (SET " + jti + " is still acknowledged): " + ex.Message);
-                    evt.Ended = false;
+                    _log.Error("ssf: onEndSessions threw for " + pair.Key + " (the sessions are ended and SET " + jti + " is still acknowledged): " + ex.Message);
                 }
-                if (evt.Ended)
-                    foreach (var localId in sessions) Forget(localId);
             }
             List<SignalHandler> handlers;
             lock (_gate)
@@ -826,16 +1158,44 @@ public sealed class SignalsReceiver
         }
     }
 
+    // The latest tracked time (Unix ms) a session an event ends may have:
+    // min(iat, arrival) + 60 s, so a SET delivered late does not end a sign-in
+    // made after the event. A missing, non-numeric or out-of-range iat counts
+    // as the arrival.
+    internal static long Cutoff(Dictionary<string, object?> payload)
+    {
+        var arrival = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var at = arrival;
+        var seconds = double.NaN;
+        var raw = payload.GetValueOrDefault("iat");
+        if (raw is long whole) seconds = whole;
+        else if (raw is double fraction) seconds = fraction;
+        if (double.IsFinite(seconds) && seconds > 0 && seconds < 253_402_300_799) at = Math.Min(arrival, (long)(seconds * 1000));
+        return at + 60_000;
+    }
+
+    // The sessions an event names that the index tracked at or before the
+    // cut-off; how many it left out for being newer is the caller's to log.
+    List<string> SessionsFor(string eventType, Dictionary<string, string> subject, long cutoffMs, out int excluded)
+    {
+        var found = SessionsFor(eventType, subject);
+        excluded = found.RemoveAll(localId => _index.TrackedAt(localId) is { } tracked && tracked > cutoffMs);
+        return found;
+    }
+
     List<string> SessionsFor(string eventType, Dictionary<string, string> subject)
     {
         if (eventType == Events.Catalog["verification"] || eventType == Events.Catalog["stream_updated"]) return new List<string>();
-        if (subject.TryGetValue("idp_session", out var idp) && idp != "")
-        {
-            var found = _index.ByIdPSession(idp);
-            if (found.Count > 0 || eventType == Events.Catalog["session_revoked"]) return found;
-        }
+        // Only a session-revoked narrows to the session the subject names; an
+        // account-wide event ends every session of the person, even when its
+        // subject also names one session.
+        var idp = subject.TryGetValue("idp_session", out var named) ? named : "";
+        if (idp != "" && eventType == Events.Catalog["session_revoked"]) return _index.ByIdPSession(idp);
         if (subject.TryGetValue("person", out var person) && person != "") return _index.ByPerson(person);
         if (subject.TryGetValue("email", out var email) && email != "") return _index.ByEmail(email);
+        // Naming only a provider session, an account-wide event ends every
+        // session of its owners.
+        if (idp != "") return _index.ByOwnersOfIdPSession(idp);
         return new List<string>();
     }
 
@@ -959,14 +1319,101 @@ public sealed class SignalsReceiver
         return found;
     }
 
+    // Called between selecting the sessions an event ends and ending them;
+    // a test re-adds a sign-in there.
+    internal Action? BeforeEnding { get; set; }
+
+    bool Forget(string localId, long cutoffMs)
+    {
+        bool taken;
+        lock (_trackGate)
+        {
+            taken = _index.TakeIfTrackedBy(localId, cutoffMs, out var session);
+            if (session != null) SubjectsGone(session);
+        }
+        if (taken) SendSubjectCalls();
+        return taken;
+    }
+
     void Forget(string localId)
     {
-        var session = _index.Take(localId);
-        if (session == null) return;
-        var others = session.Person != "" ? _index.ByPerson(session.Person)
-            : session.Email != "" ? _index.ByEmail(session.Email)
-            : new List<string>();
-        if (others.Count == 0) SubjectCall(false, session);
+        lock (_trackGate)
+        {
+            var session = _index.Take(localId);
+            if (session != null) SubjectsGone(session);
+        }
+        SendSubjectCalls();
+    }
+
+    // Also what the index's Dropped raises, on whichever thread made the
+    // lookup that found a session expired: it only queues, and the call is
+    // sent at the next poll, Track or Untrack, never over HTTP on that thread.
+    void SubjectsGone(Session session)
+    {
+        lock (_trackGate)
+        {
+            var others = session.Person != "" ? _index.HoldsPerson(session.Person)
+                : session.Email != "" && _index.HoldsEmail(session.Email);
+            if (!others) QueueSubject(false, session);
+        }
+    }
+
+    const int MaxSubjectCalls = 1000;
+    readonly object _trackGate = new();
+    readonly object _subjectLock = new();
+    readonly object _sendGate = new();
+    readonly List<(bool Add, Session Session)> _subjectCalls = new();
+
+    void QueueSubject(bool add, Session session)
+    {
+        if (!_addSubjects) return;
+        lock (_subjectLock)
+        {
+            if (_subjectCalls.Count >= MaxSubjectCalls)
+            {
+                _subjectCalls.RemoveAt(0);
+                _log.Warn("ssf: too many Add/Remove Subject calls waiting for the transmitter; dropped the oldest");
+            }
+            _subjectCalls.Add((add, session));
+        }
+    }
+
+    // One sender at a time, so the calls leave in the order they were queued.
+    // A caller that finds another sending returns at once and leaves its calls
+    // to that one, so no caller waits behind another's HTTP calls. A sender
+    // sends only what was queued when it took the gate, and once more for
+    // what arrived while it sent; anything later goes with the next Track,
+    // Untrack or poll, so no caller is kept sending.
+    void SendSubjectCalls()
+    {
+        for (var pass = 0; pass < 2; pass++)
+        {
+            if (!Monitor.TryEnter(_sendGate)) return;
+            try
+            {
+                int count;
+                lock (_subjectLock) count = _subjectCalls.Count;
+                for (var i = 0; i < count; i++)
+                {
+                    (bool Add, Session Session) next;
+                    lock (_subjectLock)
+                    {
+                        if (_subjectCalls.Count == 0) break;
+                        next = _subjectCalls[0];
+                        _subjectCalls.RemoveAt(0);
+                    }
+                    SubjectCall(next.Add, next.Session);
+                }
+            }
+            finally
+            {
+                Monitor.Exit(_sendGate);
+            }
+            lock (_subjectLock)
+            {
+                if (_subjectCalls.Count == 0) return;
+            }
+        }
     }
 
     void SubjectCall(bool add, Session session)

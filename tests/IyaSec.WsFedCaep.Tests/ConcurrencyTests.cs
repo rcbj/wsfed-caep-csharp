@@ -157,7 +157,9 @@ public class ConcurrencyTests
             }
         });
         Assert.Equal(1, won);
-        Assert.Equal(Users, store.Calls);
+        // One call per presentation under the hashed key, and the winner's
+        // one more under the raw key of earlier versions (LegacyReplayKeys).
+        Assert.Equal(Users + 1, store.Calls);
     }
 
     [Fact]
@@ -267,6 +269,11 @@ public class ConcurrencyTests
         var ended = new List<string>();
         var receiver = Receiver(stub, (ids, _) => { lock (ended) ended.AddRange(ids); });
         receiver.Start();
+        // Start's polling loop runs its first poll on a thread of its own, and
+        // a PollOnce made while that poll is in flight waits for it instead of
+        // polling again. Stopping waits for the loop, so this test's own polls
+        // are the only ones and each sees every SET put before it.
+        receiver.Stop();
         try
         {
             Together(Users, k =>
@@ -387,24 +394,6 @@ public class ConcurrencyTests
     }
 
     // ---- The demo ----
-
-    [Fact]
-    public void Concurrency_demo_an_unmatched_session_revoked_ends_only_the_named_persons_sessions()
-    {
-        var sessions = new List<(string, Login)>
-        {
-            ("L-alice", SsfTests.LoginOf("alice", "assertion-1")),
-            ("L-bob", SsfTests.LoginOf("bob", "assertion-2")),
-        };
-        SignalEvent Revoked(Dictionary<string, string> subject) => new() { Type = Events.Catalog["session_revoked"], Subject = subject };
-        Assert.Equal(new[] { "L-alice" }, App.UnmatchedRevocation(Revoked(new() { ["person"] = "urn:uuid:alice", ["idp_session"] = "sign-on-1" }), sessions));
-        Assert.Equal(new[] { "L-bob" }, App.UnmatchedRevocation(Revoked(new() { ["email"] = "BOB@example.com" }), sessions));
-        Assert.Empty(App.UnmatchedRevocation(Revoked(new() { ["person"] = "urn:uuid:carol" }), sessions));
-        Assert.Empty(App.UnmatchedRevocation(Revoked(new()), sessions));
-        var matched = Revoked(new() { ["person"] = "urn:uuid:alice" });
-        matched.Sessions.Add("L-alice");
-        Assert.Empty(App.UnmatchedRevocation(matched, sessions));
-    }
 
     sealed class Site : IDisposable
     {

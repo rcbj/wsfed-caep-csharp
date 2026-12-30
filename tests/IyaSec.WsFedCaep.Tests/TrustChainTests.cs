@@ -340,7 +340,7 @@ public class LiveStatusTests
     }
 
     [Fact]
-    public void ReportsTheSignInAndTheEventsAndSessionRevokedEndsTheNamedPersonsSession()
+    public void ReportsTheSignInAndTheEventsAndAnUnmatchedSessionRevokedEndsNothing()
     {
         var app = SignedIn(out var sid);
         var first = Status(app, sid);
@@ -355,17 +355,15 @@ public class LiveStatusTests
         Assert.Equal(Events.Catalog["credential_change"], second.GetProperty("events")[0].GetProperty("type").GetString());
         Assert.Equal("jti-1", second.GetProperty("events")[0].GetProperty("jti").GetString());
 
-        // iya-sts main's SessionIndex is the assertion id, so the event matched no
-        // tracked session. One that names someone else ends nothing.
+        // A session-revoked that matched no tracked session ends nothing,
+        // whoever it names: it never widens to the person.
         app.Remember(new SignalEvent { Type = Events.Catalog["session_revoked"], Jti = "jti-2", Subject = new() { ["person"] = "urn:uuid:bob" } });
         Assert.True(Status(app, sid).GetProperty("signedIn").GetBoolean());
         app.Remember(new SignalEvent { Type = Events.Catalog["session_revoked"], Jti = "jti-3" });
         Assert.True(Status(app, sid).GetProperty("signedIn").GetBoolean());
-        // One that names this person ends their session.
         app.Remember(new SignalEvent { Type = Events.Catalog["session_revoked"], Jti = "jti-4", Subject = new() { ["person"] = "urn:uuid:alice" } });
         var third = Status(app, sid);
-        Assert.False(third.GetProperty("signedIn").GetBoolean());
-        Assert.Equal(JsonValueKind.Null, third.GetProperty("subject").ValueKind);
+        Assert.True(third.GetProperty("signedIn").GetBoolean());
         Assert.Equal(4, third.GetProperty("events").GetArrayLength());
         Assert.Equal(Events.Catalog["session_revoked"], third.GetProperty("events")[3].GetProperty("type").GetString());
     }
