@@ -55,5 +55,5 @@ The library never changes the host process by itself. `TokenCacheHardening.Disab
 
 **An account-wide event naming only a provider session** ends every session of the people who own that provider session's sessions, and that provider session's own sessions. A bare opaque subject names the person, never a session. Only session-revoked narrows to the session.
 
-**A late event keeps a newer sign-in.** The index records when it first tracked each session, and an event ends only sessions tracked at or before `min(iat, arrival) + 60 s`. A missing, non-finite or out-of-range `iat` counts as the arrival.
+**A late event keeps a newer sign-in.** The index records when it first tracked each session, and an event ends only sessions tracked at or before `min(iat, arrival) + 60 s`. A missing or out-of-range `iat` counts as the arrival; a SET whose `iat` is a number the token library cannot read is refused as malformed. Each event that keeps a session this way logs one line with the count.
 

@@ -430,7 +430,8 @@ public class TokenCacheStateTests
     {
         using var stub = new SsfTests.Stub();
         var ended = new List<string>();
-        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        var log = new SsfTests.MemLog();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = log });
         receiver.Start();
         try
         {
@@ -442,10 +443,67 @@ public class TokenCacheStateTests
             receiver.PollOnce();
             Assert.Empty(ended);
             Assert.True(receiver.IsTracked("L-r1"));
+            // One line says how many were kept, and names nobody.
+            lock (log.Lines)
+            {
+                var kept = Assert.Single(log.Lines, line => line.Contains("cut-off", StringComparison.Ordinal));
+                Assert.Contains("kept 1 session(s)", kept, StringComparison.Ordinal);
+                Assert.DoesNotContain("rhea", kept, StringComparison.Ordinal);
+                Assert.DoesNotContain("L-r1", kept, StringComparison.Ordinal);
+            }
             // A current one ends it.
             stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:rhea" }, null, null, "", "");
             receiver.PollOnce();
             Assert.Equal(new[] { "L-r1" }, ended);
+        }
+        finally
+        {
+            receiver.Stop();
+        }
+    }
+
+    [Fact]
+    public void ALocalIdReusedForAnotherSignInIsTrackedFromTheReuse()
+    {
+        using var stub = new SsfTests.Stub();
+        var receiver = new SignalsReceiver(stub.Url, (_, _) => { }, new ReceiverOptions { PollIntervalMs = 60000, Log = new SsfTests.MemLog() });
+        receiver.Track("L-u1", SsfTests.LoginOf("uma", "IDP-U1"));
+        var first = receiver.SessionIndex.TrackedAt("L-u1");
+        Thread.Sleep(20);
+        // The same sign-in again keeps its first-tracked time.
+        receiver.Track("L-u1", SsfTests.LoginOf("uma", "IDP-U1"));
+        Assert.Equal(first, receiver.SessionIndex.TrackedAt("L-u1"));
+        // Another person, or another IdP session, under the same local id is new.
+        receiver.Track("L-u1", SsfTests.LoginOf("vera", "IDP-V1"));
+        var second = receiver.SessionIndex.TrackedAt("L-u1");
+        Assert.True(second > first);
+        Thread.Sleep(20);
+        receiver.Track("L-u1", SsfTests.LoginOf("vera", "IDP-V2"));
+        Assert.True(receiver.SessionIndex.TrackedAt("L-u1") > second);
+    }
+
+    [Fact]
+    public void ASetWhoseIatCannotBeReadIsRefusedAsMalformedWithoutAKeyFetch()
+    {
+        using var stub = new SsfTests.Stub();
+        var ended = new List<string>();
+        var log = new SsfTests.MemLog();
+        var receiver = new SignalsReceiver(stub.Url, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOptions { PollIntervalMs = 60000, Log = log });
+        receiver.Start();
+        try
+        {
+            receiver.Track("L-w1", SsfTests.LoginOf("wren", "IDP-W1"));
+            var jti = stub.Put(Events.Catalog["account_disabled"], new Dictionary<string, object?> { ["format"] = "opaque", ["id"] = "urn:uuid:wren" }, null, null, "", "", 1e300);
+            receiver.PollOnce();
+            var fetches = Volatile.Read(ref stub.JwksFetches);
+            receiver.PollOnce();
+            Assert.Empty(ended);
+            Assert.True(receiver.IsTracked("L-w1"));
+            Assert.Equal(fetches, Volatile.Read(ref stub.JwksFetches));
+            Dictionary<string, object?> err;
+            lock (stub.Errs) err = Assert.IsType<Dictionary<string, object?>>(stub.Errs[jti]);
+            Assert.Equal("invalid_request", err["err"]);
+            lock (log.Lines) Assert.Contains(log.Lines, line => line.Contains("iat is a number this receiver cannot read", StringComparison.Ordinal));
         }
         finally
         {

@@ -36,9 +36,15 @@ public class SsfTests
     internal sealed class MemLog : ISignalsLog
     {
         public List<string> Errors { get; } = new();
-        public void Info(string message) { }
-        public void Warn(string message) { }
-        public void Error(string message) { lock (Errors) Errors.Add(message); }
+        // Every line, any level.
+        public List<string> Lines { get; } = new();
+        public void Info(string message) { lock (Lines) Lines.Add(message); }
+        public void Warn(string message) { lock (Lines) Lines.Add(message); }
+        public void Error(string message)
+        {
+            lock (Errors) Errors.Add(message);
+            lock (Lines) Lines.Add(message);
+        }
     }
 
     internal sealed class Stub : IDisposable
@@ -50,6 +56,7 @@ public class SsfTests
         public List<string> Acked { get; } = new();
         public Dictionary<string, object?> Errs { get; } = new();
         public int Created;
+        public int JwksFetches;
         public List<Dictionary<string, object?>> Streams { get; } = new();
         public List<Dictionary<string, object?>> Verifications { get; } = new();
         public int VerifyStatus = 204;
@@ -146,6 +153,7 @@ public class SsfTests
                 }
                 else if (path == "/jwks")
                 {
+                    Interlocked.Increment(ref JwksFetches);
                     body = new Dictionary<string, object?> { ["keys"] = new[] { Jwk } };
                 }
                 else if (path == "/ssf/stream" && ctx.Request.HttpMethod == "GET")
